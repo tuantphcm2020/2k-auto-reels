@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-2K Auto Reels Cloud — GitHub Actions Runner v1.0
-Chạy tự động trên máy ảo Ubuntu miễn phí của GitHub Actions khi được Cloudflare Worker đánh thức:
-1. Nhận danh sách bài đến giờ từ Cloudflare Worker (/api/runner/claim)
-2. Tải video nguồn sạch logo (ưu tiên Server PA2 + dự phòng yt-dlp trực tiếp)
-3. AI viết lại tiêu đề + xoay câu dẫn bình luận Shopee Affiliate (Gemini đa Key)
-4. (Tùy chọn B3) Tách lời thoại -> Dịch sub <=10 từ + Lồng tiếng Google TTS
-5. Render FFmpeg áp bộ hiệu ứng B2 (Gương, Cắt đầu/đuôi, Gradient, Lật, Màu, Tốc độ, Logo, Xóa metadata)
-6. Đăng NGAY (PUBLISHED) lên Fanpage qua Meta Graph API v21.0
-7. Trả kết quả về Cloudflare Worker để tự thả bình luận trễ 2-5 phút & báo cáo Telegram.
+2K Auto Reels Cloud — GitHub Actions Runner v1.1
+Nâng cấp v1.1:
+- Hỗ trợ Logo Ảnh PNG/WebP/JPG tách nền (giải mã trực tiếp từ Cloudflare KV) & Logo Chữ
+- Hỗ trợ chỉnh Độ mờ Logo (Opacity 10-100%), Kích thước Logo (Scale 8-38%) và Vị trí Bay xung quanh (bounce DVD)
+- Sửa lớp phủ Gradient đáy thành dải chuyển sắc mượt thật sự (sinh ảnh PNG alpha gradient 0% -> 74% không cần thêm thư viện)
+- Khi để trống Logo Chữ & không có Logo Ảnh -> không chèn bất kỳ chữ nào lên video
 """
 
 import base64
@@ -17,11 +14,13 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.parse
+import zlib
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
@@ -72,6 +71,55 @@ def escape_sub_path(path: str) -> str:
     return path.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
 
 
+def create_smooth_bottom_gradient_png(out_path: str, height: int = 384, max_alpha: int = 190) -> str:
+    """
+    Sinh nhanh 1 file ảnh PNG RGBA 1xH có dải chuyển sắc mượt (alpha 0 ở trên -> max_alpha ở sát đáy)
+    bằng thư viện chuẩn Python (zlib + struct), không cần Pillow.
+    """
+    h = max(32, int(height))
+    rows = bytearray()
+    for y in range(h):
+        ratio = y / max(1, h - 1)
+        # Đường cong mượt (mờ nhẹ ở mép trên, đậm dần ở đáy để nổi chữ/sub)
+        alpha = int(round(max_alpha * (ratio ** 1.45)))
+        alpha = max(0, min(255, alpha))
+        # Filter byte 0 + 1 RGBA pixel (0, 0, 0, alpha)
+        rows.extend((0, 0, 0, 0, alpha))
+
+    def _chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack("!I", len(data)) + ctype + data + struct.pack("!I", crc)
+
+    ihdr = struct.pack("!IIBBBBB", 1, h, 8, 6, 0, 0, 0)  # 1xH, 8-bit RGBA
+    idat = zlib.compress(bytes(rows), level=6)
+    png_bytes = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+    with open(out_path, "wb") as f:
+        f.write(png_bytes)
+    return out_path
+
+
+def decode_data_url_image(data_url: str, work_dir: str) -> str:
+    """Giải mã data:image/...;base64,... thành file ảnh tạm cho FFmpeg overlay."""
+    s = str(data_url or "").strip()
+    if not s:
+        return ""
+    m = re.match(r"^data:image/(png|webp|jpeg|jpg);base64,(.+)$", s, re.I | re.S)
+    if not m:
+        return ""
+    ext = m.group(1).lower().replace("jpeg", "jpg")
+    b64_data = re.sub(r"\s+", "", m.group(2))
+    try:
+        raw = base64.b64decode(b64_data)
+        if len(raw) < 64 or len(raw) > 250_000:
+            return ""
+        out_p = os.path.join(work_dir, f"page_logo.{ext}")
+        with open(out_p, "wb") as f:
+            f.write(raw)
+        return out_p
+    except Exception:
+        return ""
+
+
 def ffprobe_video(mp4_path: str) -> Dict[str, Any]:
     out = {"ok": False, "duration": 0.0, "width": 0, "height": 0, "has_audio": False}
     try:
@@ -106,7 +154,6 @@ def download_source_video(source_url: str, pa2_url: str, work_dir: str) -> Tuple
     out_mp4 = os.path.join(work_dir, "source.mp4")
     title = ""
 
-    # Tầng 1: Gọi Server PA2 (nếu đã cấu hình — hỗ trợ mạnh Shopee không logo, Douyin, FB, IG, TikTok)
     if pa2_url and pa2_url.startswith("http"):
         try:
             log(f"Đang bóc tách nguồn qua PA2 ({pa2_url})...")
@@ -139,7 +186,6 @@ def download_source_video(source_url: str, pa2_url: str, work_dir: str) -> Tuple
         except Exception as exc:
             log(f"PA2 không lấy được ({str(exc)[:100]}), chuyển sang yt-dlp trực tiếp...")
 
-    # Tầng 2: Dùng yt-dlp trực tiếp ngay trên GitHub Actions
     log("Đang tải nguồn trực tiếp bằng yt-dlp...")
     if os.path.isfile(out_mp4):
         try:
@@ -218,7 +264,7 @@ def call_gemini(keys: List[str], parts: List[Dict[str, Any]], json_mode: bool = 
 def rewrite_title_with_ai(orig_title: str, page_name: str, keys: List[str]) -> str:
     base = (orig_title or "").strip()[:180]
     if not keys:
-        tag = re.sub(r'[^a-zA-Z0-9]', '', page_name.lower()) or 'reels'
+        tag = re.sub(r"[^a-zA-Z0-9]", "", page_name.lower()) or "reels"
         return base or f"Video hay mỗi ngày #{tag}"
 
     safe_base = base or "Video review sản phẩm tiện ích"
@@ -276,10 +322,6 @@ def build_b3_sub_and_dub(
     keys: List[str],
     work_dir: str,
 ) -> Tuple[str, str]:
-    """
-    B3 Tự động: Tách âm thanh 8kHz mono -> Gemini tách lời & dịch <=10 từ -> Tạo file .SRT + track lồng tiếng Google TTS.
-    Trả về (srt_path, dub_wav_path). Trả về ("", "") nếu không có lời thoại hoặc thiếu Gemini Key.
-    """
     if not keys:
         return "", ""
     wav_path = os.path.join(work_dir, "b3_src.wav")
@@ -379,7 +421,7 @@ def build_b3_sub_and_dub(
 
 
 # =============================================================================
-# 3. RENDER FFMPEG B2 + B3 (NHANH, CHUẨN 9:16 H.264/AAC CHO FACEBOOK REELS)
+# 3. RENDER FFMPEG B2 + B3 v1.1 (GRADIENT MƯỢT + LOGO ẢNH/CHỮ + ĐỘ MỜ + BAY XUNG QUANH)
 # =============================================================================
 COLOR_FILTERS = {
     "Clean": "eq=contrast=1.03:saturation=1.06:brightness=0.01",
@@ -397,8 +439,10 @@ def build_ffmpeg_render_cmd(
     probe: Dict[str, Any],
     b2: Dict[str, Any],
     b3: Dict[str, Any],
+    work_dir: str = "",
     srt_path: str = "",
     dub_wav: str = "",
+    logo_img_path: str = "",
 ) -> Tuple[List[str], float, float]:
     use_b2 = bool(b2.get("enabled", True))
     quality = "1080p" if b2.get("quality") == "1080p" else "720p"
@@ -408,25 +452,45 @@ def build_ffmpeg_render_cmd(
     trim_s = float(b2.get("trim_start") or 0.0) if use_b2 else 0.0
     trim_e = float(b2.get("trim_end") or 0.0) if use_b2 else 0.0
     trim_s = max(0.0, min(trim_s, max(0.0, total_dur - 3.5)))
-    trim_dur = max(3.0, min(88.0, total_dur - trim_s - trim_e))  # Facebook Reels tối đa 90s!
+    trim_dur = max(3.0, min(88.0, total_dur - trim_s - trim_e))
 
     speed = float(b2.get("speed") or 1.0) if use_b2 else 1.0
     speed = max(0.8, min(1.5, speed))
     if dub_wav:
-        # Khi có lồng tiếng theo timeline B3, giữ tốc độ 1.0x để khớp tuyệt đối lời thoại & phụ đề
         speed = 1.0
 
     orig_vol = max(0.0, min(2.0, float(b2.get("orig_volume", 100)) / 100.0)) if use_b2 else 1.0
     has_audio = bool(probe.get("has_audio"))
 
+    # Quản lý chỉ số input động sạch sẽ cho FFmpeg
     cmd = ["ffmpeg", "-y", "-ss", f"{trim_s:.2f}", "-t", f"{trim_dur:.2f}", "-i", src_mp4]
+    next_idx = 1
+
     dub_idx = -1
+    silent_idx = -1
     if dub_wav and os.path.isfile(dub_wav):
-        dub_idx = 1
+        dub_idx = next_idx
         cmd += ["-i", dub_wav]
+        next_idx += 1
     elif not has_audio:
-        # Sinh track âm thanh im lặng nếu video gốc không có tiếng để Meta Reels luôn chấp nhận
+        silent_idx = next_idx
         cmd += ["-f", "lavfi", "-t", f"{trim_dur / speed:.2f}", "-i", "anullsrc=r=44100:cl=stereo"]
+        next_idx += 1
+
+    grad_idx = -1
+    grad_h = int(out_h * 0.30)
+    if use_b2 and b2.get("gradient_enabled"):
+        g_dir = work_dir or tempfile.gettempdir()
+        grad_png = create_smooth_bottom_gradient_png(os.path.join(g_dir, "smooth_grad.png"), height=grad_h, max_alpha=190)
+        grad_idx = next_idx
+        cmd += ["-i", grad_png]
+        next_idx += 1
+
+    logo_idx = -1
+    if use_b2 and logo_img_path and os.path.isfile(logo_img_path):
+        logo_idx = next_idx
+        cmd += ["-i", logo_img_path]
+        next_idx += 1
 
     fc: List[str] = []
 
@@ -464,7 +528,7 @@ def build_ffmpeg_render_cmd(
 
     cur_v = "v0"
 
-    # 2. Làm mờ dải phụ đề gốc phía dưới (nếu bật B3 blur_bottom)
+    # 2. Làm mờ dải phụ đề gốc phía dưới (B3 blur_bottom)
     if b3.get("blur_bottom"):
         bh = int(out_h * 0.14)
         by = int(out_h * 0.75)
@@ -473,40 +537,65 @@ def build_ffmpeg_render_cmd(
         fc.append(f"[v_main][v_bl]overlay=0:{by}[v1]")
         cur_v = "v1"
 
-    # 3. Lớp phủ tối mượt phía dưới (Gradient đáy làm nổi chữ)
-    if use_b2 and b2.get("gradient_enabled"):
-        gh = int(out_h * 0.28)
-        gy = out_h - gh
-        fc.append(f"[{cur_v}]drawbox=x=0:y={gy}:w={out_w}:h={gh}:color=black@0.38:t=fill[v2]")
+    # 3. Lớp phủ Gradient đáy chuyển sắc mượt (SỬA LỖI #2!)
+    if grad_idx >= 0:
+        gy = out_h - grad_h
+        fc.append(f"[{grad_idx}:v]scale={out_w}:{grad_h}[vgrad]")
+        fc.append(f"[{cur_v}][vgrad]overlay=0:{gy}[v2]")
         cur_v = "v2"
 
-    # 4. Đóng dấu Logo chữ
-    logo_txt = escape_drawtext(b2.get("logo_text") or "") if use_b2 else ""
-    if logo_txt:
-        font_path = find_vn_font()
-        font_opt = f"fontfile='{escape_sub_path(font_path)}':" if font_path else ""
-        fs = int(out_w * 0.036)
-        pos = str(b2.get("logo_pos") or "top-right")
-        px = "w-tw-26" if "right" in pos else "26"
-        py = "h-th-36" if "bottom" in pos else "36"
-        fc.append(
-            f"[{cur_v}]drawtext={font_opt}text='{logo_txt}':fontsize={fs}:fontcolor=white@0.88:"
-            f"box=1:boxcolor=black@0.52:boxborderw=10:x={px}:y={py}[v3]"
-        )
-        cur_v = "v3"
-
-    # 5. In phụ đề Việt hóa B3 (nếu có)
+    # 4. In phụ đề Việt hóa B3 (nếu có) — đặt TRƯỚC bước setpts tốc độ
     if srt_path and os.path.isfile(srt_path):
         esc_srt = escape_sub_path(srt_path)
         style = "FontName=Noto Sans,FontSize=15,Bold=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H80000000,BorderStyle=3,Outline=1,Alignment=2,MarginV=38"
-        fc.append(f"[{cur_v}]subtitles='{esc_srt}':force_style='{style}'[v4]")
-        cur_v = "v4"
+        fc.append(f"[{cur_v}]subtitles='{esc_srt}':force_style='{style}'[vsub]")
+        cur_v = "vsub"
 
-    # 6. Tốc độ hình ảnh + khung hình 30fps
+    # 5. Áp tốc độ & fps=30 trước khi chèn Logo bay (để thời gian `t` của chuyển động bay luôn đều mượt!)
     if abs(speed - 1.0) > 0.005:
-        fc.append(f"[{cur_v}]setpts=PTS/{speed:.4f},fps=30[vout]")
+        fc.append(f"[{cur_v}]setpts=PTS/{speed:.4f},fps=30[vspd]")
     else:
-        fc.append(f"[{cur_v}]fps=30[vout]")
+        fc.append(f"[{cur_v}]fps=30[vspd]")
+    cur_v = "vspd"
+
+    # 6. Logo đóng dấu (Ưu tiên Ảnh PNG -> nếu không có mới dùng Chữ; hỗ trợ Độ mờ, Kích thước & Bay xung quanh!)
+    logo_pos = str(b2.get("logo_pos") or "top-right")
+    logo_op = max(0.10, min(1.0, float(b2.get("logo_opacity", 85)) / 100.0))
+    logo_scale = max(0.08, min(0.38, float(b2.get("logo_scale", 18)) / 100.0))
+    logo_txt = escape_drawtext(b2.get("logo_text") or "") if use_b2 else ""
+
+    if logo_idx >= 0:
+        lw = max(48, int(round(out_w * logo_scale)))
+        lw -= lw % 2
+        fc.append(f"[{logo_idx}:v]scale={lw}:-1,format=rgba,colorchannelmixer=aa={logo_op:.2f}[vlogo]")
+        if logo_pos == "bounce":
+            vx = int(round(out_w * 0.14))
+            vy = int(round(out_h * 0.055))
+            ox = f"'20+abs(mod(t*{vx}\\,2*max(2\\,W-w-40))-max(2\\,W-w-40))'"
+            oy = f"'36+abs(mod(t*{vy}\\,2*max(2\\,H-h-96))-max(2\\,H-h-96))'"
+        else:
+            ox = "W-w-26" if "right" in logo_pos else "26"
+            oy = "H-h-40" if "bottom" in logo_pos else "36"
+        fc.append(f"[{cur_v}][vlogo]overlay=x={ox}:y={oy}[vout]")
+    elif logo_txt:
+        font_path = find_vn_font()
+        font_opt = f"fontfile='{escape_sub_path(font_path)}':" if font_path else ""
+        fs = max(18, int(round(out_w * logo_scale * 0.22)))
+        box_op = max(0.05, min(0.70, logo_op * 0.58))
+        if logo_pos == "bounce":
+            vx = int(round(out_w * 0.14))
+            vy = int(round(out_h * 0.055))
+            px = f"'20+abs(mod(t*{vx}\\,2*max(2\\,w-tw-40))-max(2\\,w-tw-40))'"
+            py = f"'36+abs(mod(t*{vy}\\,2*max(2\\,h-th-96))-max(2\\,h-th-96))'"
+        else:
+            px = "w-tw-26" if "right" in logo_pos else "26"
+            py = "h-th-40" if "bottom" in logo_pos else "36"
+        fc.append(
+            f"[{cur_v}]drawtext={font_opt}text='{logo_txt}':fontsize={fs}:fontcolor=white@{logo_op:.2f}:"
+            f"box=1:boxcolor=black@{box_op:.2f}:boxborderw=10:x={px}:y={py}[vout]"
+        )
+    else:
+        fc.append(f"[{cur_v}]null[vout]")
 
     # 7. Âm thanh (Gốc / Lồng tiếng B3 / Im lặng)
     if dub_idx >= 0:
@@ -523,7 +612,7 @@ def build_ffmpeg_render_cmd(
             a_parts.append(f"volume={orig_vol:.2f}")
         fc.append(f"[0:a]{','.join(a_parts) if a_parts else 'anull'}[aout]")
     else:
-        fc.append("[1:a]acopy[aout]")
+        fc.append(f"[{silent_idx}:a]acopy[aout]")
 
     cmd += [
         "-filter_complex", ";".join(fc),
@@ -544,7 +633,6 @@ def build_ffmpeg_render_cmd(
 def publish_facebook_reel_now(page_id: str, page_token: str, mp4_path: str, description: str) -> Tuple[str, str]:
     file_size = os.path.getsize(mp4_path)
 
-    # Bước 1: Start
     r1 = requests.post(
         f"{GRAPH_BASE}/{page_id}/video_reels",
         data={"upload_phase": "start", "access_token": page_token},
@@ -557,7 +645,6 @@ def publish_facebook_reel_now(page_id: str, page_token: str, mp4_path: str, desc
     video_id = str(d1["video_id"])
     upload_url = d1.get("upload_url") or f"https://rupload.facebook.com/video-upload/{GRAPH_VER}/{video_id}"
 
-    # Bước 2: Binary upload
     with open(mp4_path, "rb") as f:
         r2 = requests.post(
             upload_url,
@@ -574,7 +661,6 @@ def publish_facebook_reel_now(page_id: str, page_token: str, mp4_path: str, desc
     if not r2.ok or not d2.get("success"):
         raise RuntimeError(f"Meta upload lỗi: {d2.get('error', {}).get('message') or r2.text[:180]}")
 
-    # Bước 3: Finish -> ĐĂNG NGAY (video_state = PUBLISHED)
     r3 = requests.post(
         f"{GRAPH_BASE}/{page_id}/video_reels",
         data={
@@ -645,9 +731,21 @@ def process_one_job(item: Dict[str, Any], gemini_keys: List[str], pa2_url: str) 
                 log("Đang chạy B3: Tách lời -> Dịch phụ đề & Lồng tiếng Google TTS...")
                 srt_path, dub_wav = build_b3_sub_and_dub(src_mp4, ts, td, b3.get("target_lang") or "Tiếng Việt", gemini_keys, work_dir)
 
+            logo_img_path = decode_data_url_image(b2.get("logo_img") or "", work_dir) if b2.get("enabled", True) else ""
+
             out_mp4 = os.path.join(work_dir, "output_reels.mp4")
-            cmd, _, _ = build_ffmpeg_render_cmd(src_mp4, out_mp4, probe, b2, b3, srt_path=srt_path, dub_wav=dub_wav)
-            log("Đang render FFmpeg B2/B3 chuẩn 9:16 H.264/AAC...")
+            cmd, _, _ = build_ffmpeg_render_cmd(
+                src_mp4,
+                out_mp4,
+                probe,
+                b2,
+                b3,
+                work_dir=work_dir,
+                srt_path=srt_path,
+                dub_wav=dub_wav,
+                logo_img_path=logo_img_path,
+            )
+            log("Đang render FFmpeg B2/B3 v1.1 chuẩn 9:16 H.264/AAC...")
             pr = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
             if pr.returncode != 0 or not os.path.isfile(out_mp4) or os.path.getsize(out_mp4) < 20000:
                 raise RuntimeError(f"FFmpeg render lỗi: {(pr.stderr or '')[-240:]}")
