@@ -1,0 +1,705 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+2K Auto Reels Cloud — GitHub Actions Runner v1.0
+Chạy tự động trên máy ảo Ubuntu miễn phí của GitHub Actions khi được Cloudflare Worker đánh thức:
+1. Nhận danh sách bài đến giờ từ Cloudflare Worker (/api/runner/claim)
+2. Tải video nguồn sạch logo (ưu tiên Server PA2 + dự phòng yt-dlp trực tiếp)
+3. AI viết lại tiêu đề + xoay câu dẫn bình luận Shopee Affiliate (Gemini đa Key)
+4. (Tùy chọn B3) Tách lời thoại -> Dịch sub <=10 từ + Lồng tiếng Google TTS
+5. Render FFmpeg áp bộ hiệu ứng B2 (Gương, Cắt đầu/đuôi, Gradient, Lật, Màu, Tốc độ, Logo, Xóa metadata)
+6. Đăng NGAY (PUBLISHED) lên Fanpage qua Meta Graph API v21.0
+7. Trả kết quả về Cloudflare Worker để tự thả bình luận trễ 2-5 phút & báo cáo Telegram.
+"""
+
+import base64
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+from typing import Any, Dict, List, Optional, Tuple
+
+import requests
+import yt_dlp
+
+GRAPH_VER = "v21.0"
+GRAPH_BASE = f"https://graph.facebook.com/{GRAPH_VER}"
+CHROME_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+WORKER_URL = os.environ.get("WORKER_URL", "").strip().rstrip("/")
+RUNNER_SECRET = os.environ.get("RUNNER_SECRET", "").strip()
+JOB_IDS_INPUT = os.environ.get("JOB_IDS", "").strip()
+
+
+def log(msg: str) -> None:
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def find_vn_font() -> str:
+    candidates = [
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    ]
+    for p in candidates:
+        if os.path.isfile(p):
+            return p
+    return ""
+
+
+def escape_drawtext(s: str) -> str:
+    return (
+        str(s or "")
+        .replace("\\", "\\\\")
+        .replace(":", "\\:")
+        .replace("'", "\\'")
+        .replace("%", "\\%")
+        .replace("\n", " ")
+        .strip()
+    )
+
+
+def escape_sub_path(path: str) -> str:
+    return path.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+
+
+def ffprobe_video(mp4_path: str) -> Dict[str, Any]:
+    out = {"ok": False, "duration": 0.0, "width": 0, "height": 0, "has_audio": False}
+    try:
+        pr = subprocess.run(
+            [
+                "ffprobe", "-v", "error",
+                "-show_entries", "format=duration:stream=codec_type,width,height",
+                "-of", "json", mp4_path,
+            ],
+            capture_output=True, text=True, timeout=20,
+        )
+        info = json.loads(pr.stdout or "{}")
+        dur = float((info.get("format") or {}).get("duration") or 0)
+        for s in info.get("streams") or []:
+            if s.get("codec_type") == "video" and not out["width"]:
+                out["width"] = int(s.get("width") or 0)
+                out["height"] = int(s.get("height") or 0)
+            elif s.get("codec_type") == "audio":
+                out["has_audio"] = True
+        out["duration"] = dur
+        out["ok"] = bool(out["width"] > 0 and dur >= 1.5)
+    except Exception as exc:
+        log(f"ffprobe warn: {exc}")
+    return out
+
+
+# =============================================================================
+# 1. TẢI VIDEO NGUỒN (PA2 + YT-DLP DỰ PHÒNG)
+# =============================================================================
+def download_source_video(source_url: str, pa2_url: str, work_dir: str) -> Tuple[str, str]:
+    """Trả về (local_mp4_path, extracted_title)."""
+    out_mp4 = os.path.join(work_dir, "source.mp4")
+    title = ""
+
+    # Tầng 1: Gọi Server PA2 (nếu đã cấu hình — hỗ trợ mạnh Shopee không logo, Douyin, FB, IG, TikTok)
+    if pa2_url and pa2_url.startswith("http"):
+        try:
+            log(f"Đang bóc tách nguồn qua PA2 ({pa2_url})...")
+            r = requests.post(f"{pa2_url}/api/extract", json={"url": source_url}, timeout=55)
+            d = r.json() if r.ok else {}
+            if d.get("ok") and (d.get("localPath") or d.get("videoUrl")):
+                title = str(d.get("title") or "").strip()
+                if d.get("localPath"):
+                    dl_url = pa2_url + d["localPath"]
+                else:
+                    qs = urllib.parse.urlencode({
+                        "u": d["videoUrl"],
+                        "ref": d.get("referer") or "",
+                        "ua": d.get("ua") or "",
+                    })
+                    dl_url = f"{pa2_url}/api/proxy?{qs}"
+
+                log("Đang tải file MP4 từ PA2...")
+                with requests.get(dl_url, stream=True, timeout=90) as resp:
+                    if resp.ok:
+                        with open(out_mp4, "wb") as f:
+                            for chunk in resp.iter_content(chunk_size=131072):
+                                if chunk:
+                                    f.write(chunk)
+                if os.path.isfile(out_mp4) and os.path.getsize(out_mp4) > 20000:
+                    probe = ffprobe_video(out_mp4)
+                    if probe["ok"]:
+                        log(f"Tải qua PA2 thành công ({probe['width']}x{probe['height']}, {probe['duration']:.1f}s)")
+                        return out_mp4, title
+        except Exception as exc:
+            log(f"PA2 không lấy được ({str(exc)[:100]}), chuyển sang yt-dlp trực tiếp...")
+
+    # Tầng 2: Dùng yt-dlp trực tiếp ngay trên GitHub Actions
+    log("Đang tải nguồn trực tiếp bằng yt-dlp...")
+    if os.path.isfile(out_mp4):
+        try:
+            os.remove(out_mp4)
+        except Exception:
+            pass
+    tmpl = os.path.join(work_dir, "ydl_src.%(ext)s")
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "socket_timeout": 25,
+        "retries": 2,
+        "outtmpl": tmpl,
+        "merge_output_format": "mp4",
+        "http_headers": {"User-Agent": CHROME_UA, "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8"},
+        "format": (
+            "bestvideo[ext=mp4][height<=1920]+bestaudio[ext=m4a]/"
+            "bestvideo[height<=1920]+bestaudio/best[ext=mp4]/best"
+        ),
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(source_url, download=True)
+        if info and "entries" in info and info["entries"]:
+            info = info["entries"][0]
+        if info:
+            title = str(info.get("description") or info.get("title") or title or "").strip()
+
+    for fn in os.listdir(work_dir):
+        if fn.startswith("ydl_src.") and fn.endswith((".mp4", ".mkv", ".webm", ".mov")):
+            cand = os.path.join(work_dir, fn)
+            if os.path.getsize(cand) > 20000:
+                shutil.move(cand, out_mp4)
+                probe = ffprobe_video(out_mp4)
+                if probe["ok"]:
+                    log(f"Tải bằng yt-dlp thành công ({probe['width']}x{probe['height']}, {probe['duration']:.1f}s)")
+                    return out_mp4, title
+
+    raise RuntimeError("Không tải được video nguồn (link có thể riêng tư, đã xóa hoặc là bài ảnh).")
+
+
+# =============================================================================
+# 2. GEMINI AI (XOAY VÒNG KEY + VIẾT TIÊU ĐỀ + XOAY BÌNH LUẬN + B3 SPEECH-TO-SRT)
+# =============================================================================
+GEMINI_MODELS = ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash-lite", "gemini-2.0-flash"]
+
+
+def call_gemini(keys: List[str], parts: List[Dict[str, Any]], json_mode: bool = False) -> str:
+    if not keys:
+        return ""
+    payload: Dict[str, Any] = {"contents": [{"parts": parts}]}
+    if json_mode:
+        payload["generationConfig"] = {"temperature": 0.25, "maxOutputTokens": 4096, "responseMimeType": "application/json"}
+    else:
+        payload["generationConfig"] = {"temperature": 0.65, "maxOutputTokens": 512}
+
+    for key in keys:
+        for model in GEMINI_MODELS:
+            try:
+                r = requests.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={urllib.parse.quote(key)}",
+                    json=payload,
+                    timeout=40,
+                )
+                rj = r.json() if r.content else {}
+                text = (((rj.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [{}])[0].get("text") or ""
+                if r.ok and text:
+                    return text.strip()
+                if r.status_code in (401, 403):
+                    break
+            except Exception:
+                continue
+    return ""
+
+
+def rewrite_title_with_ai(orig_title: str, page_name: str, keys: List[str]) -> str:
+    base = (orig_title or "").strip()[:180]
+    if not keys:
+        tag = re.sub(r'[^a-zA-Z0-9]', '', page_name.lower()) or 'reels'
+        return base or f"Video hay mỗi ngày #{tag}"
+
+    safe_base = base or "Video review sản phẩm tiện ích"
+    prompt = (
+        f"Bạn là biên tập viên Facebook Reels cho kênh '{page_name}'.\n"
+        f'Tiêu đề gốc: "{safe_base}"\n'
+        f"Hãy viết lại 1 tiêu đề tiếng Việt mới hoàn toàn, tự nhiên, cuốn hút (<85 ký tự) kèm 3 hashtag sát chủ đề.\n"
+        f"Chỉ trả đúng 1 dòng duy nhất gồm Tiêu đề + Hashtag, không giải thích thêm."
+    )
+    res = call_gemini(keys, [{"text": prompt}], json_mode=False)
+    if res:
+        clean = re.sub(r"^[\"'*`]+|[\"'*`]+$", "", res.splitlines()[0].strip())
+        if len(clean) >= 4:
+            return clean[:220]
+    return base or "Chia sẻ hay mỗi ngày #reels #xuhuong"
+
+
+def spin_shopee_comment(raw_comment: str, video_title: str, keys: List[str], enable_spin: bool) -> str:
+    raw = (raw_comment or "").strip()
+    if not raw or not enable_spin or not keys:
+        return raw
+
+    m_url = re.search(r"https?://[^\s\"'<>]+", raw)
+    if not m_url:
+        return raw
+    exact_url = m_url.group(0)
+
+    prompt = (
+        f'Viết 1 câu bình luận tiếng Việt cực kỳ ngắn gọn (6-14 từ), tự nhiên như người dùng thật chia sẻ link mua hàng cho video có tiêu đề: "{video_title}".\n'
+        f"BẮT BUỘC giữ nguyên chính xác đường link sau ở cuối câu: {exact_url}\n"
+        f"Không dùng từ cấm spam, chỉ trả đúng 1 dòng bình luận."
+    )
+    res = call_gemini(keys, [{"text": prompt}], json_mode=False)
+    if res:
+        line = res.splitlines()[0].strip().strip('"').strip("'")
+        if exact_url in line and len(line) <= 260:
+            return line
+    return raw
+
+
+def sec_to_srt_ts(sec: float) -> str:
+    ms_tot = max(0, int(round(sec * 1000)))
+    h = ms_tot // 3600000
+    m = (ms_tot % 3600000) // 60000
+    s = (ms_tot % 60000) // 1000
+    ms = ms_tot % 1000
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def build_b3_sub_and_dub(
+    src_mp4: str,
+    trim_start: float,
+    trim_dur: float,
+    target_lang: str,
+    keys: List[str],
+    work_dir: str,
+) -> Tuple[str, str]:
+    """
+    B3 Tự động: Tách âm thanh 8kHz mono -> Gemini tách lời & dịch <=10 từ -> Tạo file .SRT + track lồng tiếng Google TTS.
+    Trả về (srt_path, dub_wav_path). Trả về ("", "") nếu không có lời thoại hoặc thiếu Gemini Key.
+    """
+    if not keys:
+        return "", ""
+    wav_path = os.path.join(work_dir, "b3_src.wav")
+    try:
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-ss", f"{trim_start:.2f}", "-t", f"{trim_dur:.2f}",
+                "-i", src_mp4, "-vn", "-ac", "1", "-ar", "8000", "-c:a", "pcm_s16le", wav_path,
+            ],
+            capture_output=True, timeout=30,
+        )
+    except Exception:
+        return "", ""
+
+    if not os.path.isfile(wav_path) or os.path.getsize(wav_path) < 2000 or os.path.getsize(wav_path) > 7_500_000:
+        return "", ""
+
+    with open(wav_path, "rb") as f:
+        audio_b64 = base64.b64encode(f.read()).decode("ascii")
+
+    prompt = (
+        f"Nghe đoạn âm thanh dài {trim_dur:.1f} giây này, tách lời thoại theo mốc thời gian (giây) và dịch sang {target_lang}.\n"
+        f"QUY TẮC: Mỗi câu dịch tối đa 10 từ, tự nhiên kiểu review ngắn để lồng tiếng kịp nhịp.\n"
+        'Chỉ trả về mảng JSON hợp lệ: [{"start": 0.2, "end": 2.8, "trans": "câu dịch ngắn"}]'
+    )
+    raw = call_gemini(
+        keys,
+        [{"text": prompt}, {"inline_data": {"mime_type": "audio/wav", "data": audio_b64}}],
+        json_mode=True,
+    )
+    if not raw:
+        return "", ""
+
+    cleaned = re.sub(r"```json\s*|```", "", raw, flags=re.I).strip()
+    s_idx = cleaned.find("[")
+    e_idx = cleaned.rfind("]")
+    if s_idx == -1 or e_idx <= s_idx:
+        return "", ""
+
+    try:
+        items = json.loads(cleaned[s_idx : e_idx + 1])
+    except Exception:
+        return "", ""
+    if not isinstance(items, list) or not items:
+        return "", ""
+
+    from gtts import gTTS
+
+    valid_cues = []
+    tts_files = []
+    for idx, it in enumerate(items[:40]):
+        if not isinstance(it, dict):
+            continue
+        txt = str(it.get("trans") or it.get("orig") or "").strip()
+        if not txt:
+            continue
+        st = max(0.0, float(it.get("start") or 0.0))
+        en = max(st + 0.7, min(trim_dur, float(it.get("end") or (st + 2.2))))
+        if st >= trim_dur - 0.3:
+            continue
+        valid_cues.append((st, en, txt))
+
+        mp3_i = os.path.join(work_dir, f"tts_{idx}.mp3")
+        try:
+            gTTS(text=txt, lang="vi", slow=False).save(mp3_i)
+            if os.path.isfile(mp3_i) and os.path.getsize(mp3_i) > 500:
+                tts_files.append((st, en, mp3_i))
+        except Exception:
+            pass
+
+    if not valid_cues:
+        return "", ""
+
+    srt_path = os.path.join(work_dir, "b3_sub.srt")
+    with open(srt_path, "w", encoding="utf-8", newline="\n") as f:
+        for i, (st, en, txt) in enumerate(valid_cues, 1):
+            f.write(f"{i}\n{sec_to_srt_ts(st)} --> {sec_to_srt_ts(en)}\n{txt}\n\n")
+
+    dub_wav = ""
+    if tts_files:
+        dub_wav = os.path.join(work_dir, "b3_dub.wav")
+        cmd = ["ffmpeg", "-y", "-f", "lavfi", "-t", f"{trim_dur:.2f}", "-i", "anullsrc=r=44100:cl=stereo"]
+        fc_parts = []
+        mix_inputs = ["[0:a]"]
+        for i, (st, en, mp3_i) in enumerate(tts_files, 1):
+            cmd += ["-i", mp3_i]
+            delay_ms = int(round(st * 1000))
+            fc_parts.append(f"[{i}:a]atempo=1.12,adelay={delay_ms}|{delay_ms},volume=1.35[t{i}]")
+            mix_inputs.append(f"[t{i}]")
+        fc_parts.append(f"{''.join(mix_inputs)}amix=inputs={len(mix_inputs)}:duration=first:normalize=0[aout]")
+        cmd += ["-filter_complex", ";".join(fc_parts), "-map", "[aout]", "-ac", "2", "-ar", "44100", dub_wav]
+        pr = subprocess.run(cmd, capture_output=True, timeout=60)
+        if pr.returncode != 0 or not os.path.isfile(dub_wav):
+            dub_wav = ""
+
+    return srt_path, dub_wav
+
+
+# =============================================================================
+# 3. RENDER FFMPEG B2 + B3 (NHANH, CHUẨN 9:16 H.264/AAC CHO FACEBOOK REELS)
+# =============================================================================
+COLOR_FILTERS = {
+    "Clean": "eq=contrast=1.03:saturation=1.06:brightness=0.01",
+    "Vivid": "eq=contrast=1.16:saturation=1.35:brightness=0.03",
+    "Warm": "eq=contrast=1.08:saturation=1.22:brightness=0.02,colorbalance=rs=0.06:gs=0.02:bs=-0.06",
+    "Cinema": "eq=contrast=1.22:saturation=0.84:brightness=-0.03",
+    "Soft": "eq=contrast=0.93:saturation=0.94:brightness=0.05",
+    "Dark": "eq=contrast=1.25:saturation=0.88:brightness=-0.08",
+}
+
+
+def build_ffmpeg_render_cmd(
+    src_mp4: str,
+    out_mp4: str,
+    probe: Dict[str, Any],
+    b2: Dict[str, Any],
+    b3: Dict[str, Any],
+    srt_path: str = "",
+    dub_wav: str = "",
+) -> Tuple[List[str], float, float]:
+    use_b2 = bool(b2.get("enabled", True))
+    quality = "1080p" if b2.get("quality") == "1080p" else "720p"
+    out_w, out_h = (1080, 1920) if quality == "1080p" else (720, 1280)
+
+    total_dur = max(3.0, float(probe.get("duration") or 10.0))
+    trim_s = float(b2.get("trim_start") or 0.0) if use_b2 else 0.0
+    trim_e = float(b2.get("trim_end") or 0.0) if use_b2 else 0.0
+    trim_s = max(0.0, min(trim_s, max(0.0, total_dur - 3.5)))
+    trim_dur = max(3.0, min(88.0, total_dur - trim_s - trim_e))  # Facebook Reels tối đa 90s!
+
+    speed = float(b2.get("speed") or 1.0) if use_b2 else 1.0
+    speed = max(0.8, min(1.5, speed))
+    if dub_wav:
+        # Khi có lồng tiếng theo timeline B3, giữ tốc độ 1.0x để khớp tuyệt đối lời thoại & phụ đề
+        speed = 1.0
+
+    orig_vol = max(0.0, min(2.0, float(b2.get("orig_volume", 100)) / 100.0)) if use_b2 else 1.0
+    has_audio = bool(probe.get("has_audio"))
+
+    cmd = ["ffmpeg", "-y", "-ss", f"{trim_s:.2f}", "-t", f"{trim_dur:.2f}", "-i", src_mp4]
+    dub_idx = -1
+    if dub_wav and os.path.isfile(dub_wav):
+        dub_idx = 1
+        cmd += ["-i", dub_wav]
+    elif not has_audio:
+        # Sinh track âm thanh im lặng nếu video gốc không có tiếng để Meta Reels luôn chấp nhận
+        cmd += ["-f", "lavfi", "-t", f"{trim_dur / speed:.2f}", "-i", "anullsrc=r=44100:cl=stereo"]
+
+    fc: List[str] = []
+
+    # 1. Nền gương mờ + khung chính 9:16
+    mirror_on = bool(use_b2 and b2.get("mirror_enabled", True))
+    margin_pct = max(0, min(20, int(b2.get("mirror_margin", 6)))) if mirror_on else 0
+    color_vf = COLOR_FILTERS.get(str(b2.get("color_preset") or "Clean"), "") if use_b2 else ""
+    flip_vf = "hflip" if (use_b2 and b2.get("flip_h")) else ""
+
+    fg_w = int(round(out_w * (1.0 - 2.0 * margin_pct / 100.0)))
+    fg_h = int(round(out_h * (1.0 - 2.0 * margin_pct / 100.0)))
+    fg_w -= fg_w % 2
+    fg_h -= fg_h % 2
+
+    if mirror_on and margin_pct > 0:
+        bg_chain = f"[0:v]scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},hflip,boxblur=16:2"
+        if color_vf:
+            bg_chain += "," + color_vf
+        fc.append(bg_chain + "[bg]")
+
+        fg_parts = [f"scale={fg_w}:{fg_h}:force_original_aspect_ratio=decrease"]
+        if flip_vf:
+            fg_parts.append(flip_vf)
+        if color_vf:
+            fg_parts.append(color_vf)
+        fc.append(f"[0:v]{','.join(fg_parts)}[fg]")
+        fc.append("[bg][fg]overlay=(W-w)/2:(H-h)/2[v0]")
+    else:
+        base_parts = [f"scale={out_w}:{out_h}:force_original_aspect_ratio=decrease", f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2:black"]
+        if flip_vf:
+            base_parts.append(flip_vf)
+        if color_vf:
+            base_parts.append(color_vf)
+        fc.append(f"[0:v]{','.join(base_parts)}[v0]")
+
+    cur_v = "v0"
+
+    # 2. Làm mờ dải phụ đề gốc phía dưới (nếu bật B3 blur_bottom)
+    if b3.get("blur_bottom"):
+        bh = int(out_h * 0.14)
+        by = int(out_h * 0.75)
+        fc.append(f"[{cur_v}]split[v_main][v_bsrc]")
+        fc.append(f"[v_bsrc]crop={out_w}:{bh}:0:{by},boxblur=18:2[v_bl]")
+        fc.append(f"[v_main][v_bl]overlay=0:{by}[v1]")
+        cur_v = "v1"
+
+    # 3. Lớp phủ tối mượt phía dưới (Gradient đáy làm nổi chữ)
+    if use_b2 and b2.get("gradient_enabled"):
+        gh = int(out_h * 0.28)
+        gy = out_h - gh
+        fc.append(f"[{cur_v}]drawbox=x=0:y={gy}:w={out_w}:h={gh}:color=black@0.38:t=fill[v2]")
+        cur_v = "v2"
+
+    # 4. Đóng dấu Logo chữ
+    logo_txt = escape_drawtext(b2.get("logo_text") or "") if use_b2 else ""
+    if logo_txt:
+        font_path = find_vn_font()
+        font_opt = f"fontfile='{escape_sub_path(font_path)}':" if font_path else ""
+        fs = int(out_w * 0.036)
+        pos = str(b2.get("logo_pos") or "top-right")
+        px = "w-tw-26" if "right" in pos else "26"
+        py = "h-th-36" if "bottom" in pos else "36"
+        fc.append(
+            f"[{cur_v}]drawtext={font_opt}text='{logo_txt}':fontsize={fs}:fontcolor=white@0.88:"
+            f"box=1:boxcolor=black@0.52:boxborderw=10:x={px}:y={py}[v3]"
+        )
+        cur_v = "v3"
+
+    # 5. In phụ đề Việt hóa B3 (nếu có)
+    if srt_path and os.path.isfile(srt_path):
+        esc_srt = escape_sub_path(srt_path)
+        style = "FontName=Noto Sans,FontSize=15,Bold=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H80000000,BorderStyle=3,Outline=1,Alignment=2,MarginV=38"
+        fc.append(f"[{cur_v}]subtitles='{esc_srt}':force_style='{style}'[v4]")
+        cur_v = "v4"
+
+    # 6. Tốc độ hình ảnh + khung hình 30fps
+    if abs(speed - 1.0) > 0.005:
+        fc.append(f"[{cur_v}]setpts=PTS/{speed:.4f},fps=30[vout]")
+    else:
+        fc.append(f"[{cur_v}]fps=30[vout]")
+
+    # 7. Âm thanh (Gốc / Lồng tiếng B3 / Im lặng)
+    if dub_idx >= 0:
+        if has_audio and b3.get("keep_orig_audio_when_dub"):
+            fc.append("[0:a]volume=0.20[aorig]")
+            fc.append(f"[aorig][{dub_idx}:a]amix=inputs=2:duration=first:normalize=0[aout]")
+        else:
+            fc.append(f"[{dub_idx}:a]acopy[aout]")
+    elif has_audio:
+        a_parts = []
+        if abs(speed - 1.0) > 0.005:
+            a_parts.append(f"atempo={speed:.4f}")
+        if abs(orig_vol - 1.0) > 0.01:
+            a_parts.append(f"volume={orig_vol:.2f}")
+        fc.append(f"[0:a]{','.join(a_parts) if a_parts else 'anull'}[aout]")
+    else:
+        fc.append("[1:a]acopy[aout]")
+
+    cmd += [
+        "-filter_complex", ";".join(fc),
+        "-map", "[vout]", "-map", "[aout]",
+        "-map_metadata", "-1",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k", "-ar", "44100",
+        "-movflags", "+faststart",
+        "-shortest",
+        out_mp4,
+    ]
+    return cmd, trim_s, trim_dur
+
+
+# =============================================================================
+# 4. ĐĂNG NGAY FACEBOOK REELS QUA META GRAPH API v21.0 (PUBLISHED)
+# =============================================================================
+def publish_facebook_reel_now(page_id: str, page_token: str, mp4_path: str, description: str) -> Tuple[str, str]:
+    file_size = os.path.getsize(mp4_path)
+
+    # Bước 1: Start
+    r1 = requests.post(
+        f"{GRAPH_BASE}/{page_id}/video_reels",
+        data={"upload_phase": "start", "access_token": page_token},
+        timeout=30,
+    )
+    d1 = r1.json() if r1.content else {}
+    if not r1.ok or not d1.get("video_id"):
+        raise RuntimeError(f"Meta start lỗi: {d1.get('error', {}).get('message') or r1.text[:180]}")
+
+    video_id = str(d1["video_id"])
+    upload_url = d1.get("upload_url") or f"https://rupload.facebook.com/video-upload/{GRAPH_VER}/{video_id}"
+
+    # Bước 2: Binary upload
+    with open(mp4_path, "rb") as f:
+        r2 = requests.post(
+            upload_url,
+            data=f,
+            headers={
+                "Authorization": f"OAuth {page_token}",
+                "offset": "0",
+                "file_size": str(file_size),
+                "Content-Type": "application/octet-stream",
+            },
+            timeout=180,
+        )
+    d2 = r2.json() if r2.content else {}
+    if not r2.ok or not d2.get("success"):
+        raise RuntimeError(f"Meta upload lỗi: {d2.get('error', {}).get('message') or r2.text[:180]}")
+
+    # Bước 3: Finish -> ĐĂNG NGAY (video_state = PUBLISHED)
+    r3 = requests.post(
+        f"{GRAPH_BASE}/{page_id}/video_reels",
+        data={
+            "upload_phase": "finish",
+            "video_id": video_id,
+            "video_state": "PUBLISHED",
+            "description": description,
+            "access_token": page_token,
+        },
+        timeout=45,
+    )
+    d3 = r3.json() if r3.content else {}
+    if not r3.ok or not d3.get("success"):
+        raise RuntimeError(f"Meta publish lỗi: {d3.get('error', {}).get('message') or r3.text[:180]}")
+
+    post_id = str(d3.get("post_id") or "")
+    return video_id, post_id
+
+
+# =============================================================================
+# 5. VÒNG LẶP CHÍNH XỬ LÝ TỪNG JOB
+# =============================================================================
+def report_job(payload: Dict[str, Any]) -> None:
+    try:
+        requests.post(
+            f"{WORKER_URL}/api/runner/report",
+            headers={"X-Runner-Secret": RUNNER_SECRET, "Content-Type": "application/json"},
+            json=payload,
+            timeout=30,
+        )
+    except Exception as exc:
+        log(f"Cảnh báo không gửi được report về Worker: {exc}")
+
+
+def process_one_job(item: Dict[str, Any], gemini_keys: List[str], pa2_url: str) -> None:
+    job = item["job"]
+    page = item["page"]
+    job_id = job["id"]
+    log(f"=== BẮT ĐẦU JOB {job_id} | Fanpage: {page['name']} ===")
+
+    with tempfile.TemporaryDirectory(prefix="2kar_") as work_dir:
+        try:
+            src_mp4, orig_title = download_source_video(job["source_url"], pa2_url, work_dir)
+            probe = ffprobe_video(src_mp4)
+            if not probe["ok"]:
+                raise RuntimeError("Video nguồn bị lỗi hoặc quá ngắn (<1.5s).")
+
+            b2 = page.get("b2") or {}
+            b3 = page.get("b3") or {}
+
+            final_title = (
+                rewrite_title_with_ai(orig_title, page["name"], gemini_keys)
+                if b3.get("ai_title", True)
+                else (orig_title or page["name"])
+            )
+            final_comment = spin_shopee_comment(
+                job.get("comment_text") or "",
+                final_title,
+                gemini_keys,
+                bool(b3.get("ai_comment_spin", True)),
+            )
+
+            srt_path, dub_wav = "", ""
+            if b3.get("dub_enabled"):
+                total_dur = max(3.0, float(probe["duration"]))
+                ts = max(0.0, min(float(b2.get("trim_start") or 0.0), max(0.0, total_dur - 3.5))) if b2.get("enabled", True) else 0.0
+                td = max(3.0, min(88.0, total_dur - ts - (float(b2.get("trim_end") or 0.0) if b2.get("enabled", True) else 0.0)))
+                log("Đang chạy B3: Tách lời -> Dịch phụ đề & Lồng tiếng Google TTS...")
+                srt_path, dub_wav = build_b3_sub_and_dub(src_mp4, ts, td, b3.get("target_lang") or "Tiếng Việt", gemini_keys, work_dir)
+
+            out_mp4 = os.path.join(work_dir, "output_reels.mp4")
+            cmd, _, _ = build_ffmpeg_render_cmd(src_mp4, out_mp4, probe, b2, b3, srt_path=srt_path, dub_wav=dub_wav)
+            log("Đang render FFmpeg B2/B3 chuẩn 9:16 H.264/AAC...")
+            pr = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+            if pr.returncode != 0 or not os.path.isfile(out_mp4) or os.path.getsize(out_mp4) < 20000:
+                raise RuntimeError(f"FFmpeg render lỗi: {(pr.stderr or '')[-240:]}")
+
+            log(f"Render xong ({os.path.getsize(out_mp4)/1048576:.2f} MB). Đang ĐĂNG NGAY lên Fanpage {page['name']}...")
+            video_id, post_id = publish_facebook_reel_now(page["page_id"], page["token"], out_mp4, final_title)
+            reel_url = f"https://www.facebook.com/reel/{video_id}/"
+            log(f"✅ ĐÃ ĐĂNG NGAY THÀNH CÔNG: {reel_url}")
+
+            report_job({
+                "job_id": job_id,
+                "ok": True,
+                "video_id": video_id,
+                "post_id": post_id,
+                "reel_url": reel_url,
+                "final_title": final_title,
+                "final_comment": final_comment,
+            })
+        except Exception as exc:
+            err_msg = str(exc)[:280]
+            log(f"❌ JOB {job_id} THẤT BẠI: {err_msg}")
+            report_job({"job_id": job_id, "ok": False, "error": err_msg})
+
+
+def main() -> None:
+    if not WORKER_URL or not RUNNER_SECRET:
+        log("❌ Thiếu biến môi trường WORKER_URL hoặc RUNNER_SECRET trong GitHub Secrets!")
+        sys.exit(1)
+
+    r = requests.post(
+        f"{WORKER_URL}/api/runner/claim",
+        headers={"X-Runner-Secret": RUNNER_SECRET, "Content-Type": "application/json"},
+        json={"job_ids": JOB_IDS_INPUT},
+        timeout=30,
+    )
+    if not r.ok:
+        log(f"❌ Không kết nối được Worker /api/runner/claim: HTTP {r.status_code} {r.text[:160]}")
+        sys.exit(1)
+
+    data = r.json()
+    jobs = data.get("jobs") or []
+    gemini_keys = data.get("gemini_keys") or []
+    pa2_url = str(data.get("pa2_url") or "").strip().rstrip("/")
+
+    if not jobs:
+        log("ℹ️ Không có bài viết nào cần xử lý trong phiên này.")
+        return
+
+    log(f"Nhận {len(jobs)} bài viết cần Edit & Đăng ngay.")
+    for item in jobs:
+        process_one_job(item, gemini_keys, pa2_url)
+
+
+if __name__ == "__main__":
+    main()

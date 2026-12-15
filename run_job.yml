@@ -1,0 +1,43 @@
+name: 2K Auto Reels Runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_ids:
+        description: "Comma-separated job IDs from Cloudflare Worker"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  run_reels:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install FFmpeg & Vietnamese Fonts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-noto-core fonts-dejavu-core
+
+      - name: Install Python dependencies
+        run: |
+          pip install --quiet --upgrade pip
+          pip install --quiet -r requirements.txt
+
+      - name: Run 2K Auto Reels Edit & Publish
+        env:
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          RUNNER_SECRET: ${{ secrets.RUNNER_SECRET }}
+          JOB_IDS: ${{ github.event.inputs.job_ids }}
+        run: python worker_runner.py
