@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-2K Auto Reels Cloud — GitHub Actions Runner v1.1
+2K Auto Reels Cloud — GitHub Actions Runner v1.2
 Nâng cấp v1.1:
 - Hỗ trợ Logo Ảnh PNG/WebP/JPG tách nền (giải mã trực tiếp từ Cloudflare KV) & Logo Chữ
 - Hỗ trợ chỉnh Độ mờ Logo (Opacity 10-100%), Kích thước Logo (Scale 8-38%) và Vị trí Bay xung quanh (bounce DVD)
 - Sửa lớp phủ Gradient đáy thành dải chuyển sắc mượt thật sự (sinh ảnh PNG alpha gradient 0% -> 74% không cần thêm thư viện)
 - Khi để trống Logo Chữ & không có Logo Ảnh -> không chèn bất kỳ chữ nào lên video
+- Bộ lọc xóa sạch Link Shopee/URL 2 lớp cho Tiêu đề (trước khi đưa AI, cấm trong prompt & quét lại lần cuối kể cả khi tắt AI hoặc AI lỗi)
 """
 
 import base64
@@ -230,7 +231,53 @@ def download_source_video(source_url: str, pa2_url: str, work_dir: str) -> Tuple
 # =============================================================================
 # 2. GEMINI AI (XOAY VÒNG KEY + VIẾT TIÊU ĐỀ + XOAY BÌNH LUẬN + B3 SPEECH-TO-SRT)
 # =============================================================================
-GEMINI_MODELS = ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash-lite", "gemini-2.0-flash"]
+GEMINI_MODELS = [
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-3-flash-preview",
+]
+_DISCOVERED_MODELS_CACHE: Dict[str, List[str]] = {}
+
+
+def _discover_gemini_models(key: str) -> List[str]:
+    if key in _DISCOVERED_MODELS_CACHE:
+        return _DISCOVERED_MODELS_CACHE[key]
+    try:
+        r = requests.get(
+            f"https://generativelanguage.googleapis.com/v1beta/models?key={urllib.parse.quote(key)}&pageSize=100",
+            timeout=10,
+        )
+        if r.ok:
+            skip = ("embedding", "aqa", "imagen", "veo", "tts", "audio", "live", "robotics", "computer-use", "image", "deep-research", "learnlm", "gemma")
+            ranked = []
+            for m in (r.json() or {}).get("models") or []:
+                if "generateContent" not in (m.get("supportedGenerationMethods") or []):
+                    continue
+                name = str(m.get("name") or "").replace("models/", "")
+                low = name.lower()
+                if "gemini" not in low or any(b in low for b in skip):
+                    continue
+                sc = 100 if "flash" in low else (30 if "pro" in low else 0)
+                if "flash-lite" in low:
+                    sc += 20
+                vm = re.search(r"gemini-(\d+)(?:\.(\d+))?", low)
+                if vm:
+                    sc += int(vm.group(1)) * 25 + int(vm.group(2) or 0) * 4
+                if "preview" in low or "exp" in low:
+                    sc -= 8
+                if sc > 0:
+                    ranked.append((sc, name))
+            ranked.sort(key=lambda x: x[0], reverse=True)
+            picked = [n for _, n in ranked[:6]]
+            if picked:
+                _DISCOVERED_MODELS_CACHE[key] = picked
+                return picked
+    except Exception:
+        pass
+    _DISCOVERED_MODELS_CACHE[key] = list(GEMINI_MODELS)
+    return _DISCOVERED_MODELS_CACHE[key]
 
 
 def call_gemini(keys: List[str], parts: List[Dict[str, Any]], json_mode: bool = False) -> str:
@@ -243,7 +290,8 @@ def call_gemini(keys: List[str], parts: List[Dict[str, Any]], json_mode: bool = 
         payload["generationConfig"] = {"temperature": 0.65, "maxOutputTokens": 512}
 
     for key in keys:
-        for model in GEMINI_MODELS:
+        models = _discover_gemini_models(key)
+        for model in models:
             try:
                 r = requests.post(
                     f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={urllib.parse.quote(key)}",
@@ -261,25 +309,75 @@ def call_gemini(keys: List[str], parts: List[Dict[str, Any]], json_mode: bool = 
     return ""
 
 
-def rewrite_title_with_ai(orig_title: str, page_name: str, keys: List[str]) -> str:
-    base = (orig_title or "").strip()[:180]
-    if not keys:
-        tag = re.sub(r"[^a-zA-Z0-9]", "", page_name.lower()) or "reels"
-        return base or f"Video hay mỗi ngày #{tag}"
+def strip_urls_and_promo_links(raw_text: str) -> str:
+    """
+    Bộ lọc xóa sạch 100% đường link (Shopee, shp.ee, bit.ly, http/https, tên miền trần...)
+    và cụm dẫn link mua hàng rác khỏi tiêu đề video gốc hoặc đầu ra của AI.
+    """
+    s = str(raw_text or "").replace("\r", " ").replace("\n", " ")
+    if not s.strip():
+        return ""
 
-    safe_base = base or "Video review sản phẩm tiện ích"
+    # 1. Xóa mọi URL có http://, https:// hoặc www.
+    s = re.sub(r"https?://[^\s\"'<>()\[\]]+", " ", s, flags=re.I)
+    s = re.sub(r"\bwww\.[^\s\"'<>()\[\]]+", " ", s, flags=re.I)
+
+    # 2. Xóa các link rút gọn / link sàn TMĐT không có http (VD: s.shopee.vn/abc, vn.shp.ee/xyz, bit.ly/123)
+    s = re.sub(
+        r"\b(?:[a-z0-9-]+\.)*(?:shopee\.vn|shopee\.co\.[a-z]{2}|shopee\.com\.[a-z]{2}|shp\.ee|bit\.ly|tinyurl\.com|t\.me|zalo\.me|lazada\.vn|tiki\.vn|tiktok\.com|fb\.watch|youtu\.be|linktr\.ee|beacons\.ai|bio\.link|kol\.eco|passio\.eco|mycollection\.shop|atplink\.com|goeco\.mobi|shorten\.asia|s\.net\.vn|rg\.link)(?:/[^\s\"'<>()\[\]]*)?\b",
+        " ",
+        s,
+        flags=re.I,
+    )
+
+    # 3. Xóa mọi đường dẫn dạng domain.tld/path còn sót lại (nhưng KHÔNG xóa #hashtag hay @tag)
+    s = re.sub(
+        r"(?<![#@\w])[a-z0-9-]{2,}\.(?:vn|com|net|org|co|io|me|ly|ee|shop|store|site|bio|link|top|xyz|app)/[^\s\"'<>()\[\]]+",
+        " ",
+        s,
+        flags=re.I,
+    )
+
+    # 4. Dọn các cụm dẫn link thừa bị đứt đuôi sau khi đã cắt URL
+    s = re.sub(
+        r"\b(?:link\s*(?:mua(?:\s*hàng|\s*sản\s*phẩm)?|sp|sản\s*phẩm|shopee)?(?:\s*(?:ở\s*đây|tại\s*đây|bên\s*dưới|dưới\s*cmt|dưới\s*bình\s*luận|trong\s*bio|ở\s*bio|bio))?|mua\s*(?:ngay\s*)?(?:tại\s*đây|ở\s*đây))\s*[:：\-–👉👇⬇️🔗🛒]*",
+        " ",
+        s,
+        flags=re.I,
+    )
+
+    # 5. Xóa ngoặc rỗng, mũi tên/biểu tượng link thừa & chuẩn hóa khoảng trắng
+    s = re.sub(r"\(\s*\)|\[\s*\]", " ", s)
+    s = re.sub(r"[🔗👇⬇️👉]+\s*$", "", s)
+    s = re.sub(r"\s+", " ", s).strip(" \t\r\n:：-–—|•·/\\")
+    return s
+
+
+def rewrite_title_with_ai(orig_title: str, page_name: str, keys: List[str]) -> str:
+    # Lớp 1: Quét sạch mọi link Shopee / URL khỏi tiêu đề gốc trước khi đưa vào AI
+    clean_orig = strip_urls_and_promo_links(orig_title)[:180]
+    tag = re.sub(r"[^a-zA-Z0-9]", "", page_name.lower()) or "reels"
+    fallback_title = clean_orig if len(clean_orig) >= 4 else f"Chia sẻ hay mỗi ngày #{tag} #reels"
+
+    if not keys:
+        return fallback_title
+
+    safe_base = clean_orig or "Video review sản phẩm tiện ích"
     prompt = (
         f"Bạn là biên tập viên Facebook Reels cho kênh '{page_name}'.\n"
         f'Tiêu đề gốc: "{safe_base}"\n'
         f"Hãy viết lại 1 tiêu đề tiếng Việt mới hoàn toàn, tự nhiên, cuốn hút (<85 ký tự) kèm 3 hashtag sát chủ đề.\n"
+        f"QUY TẮC BẮT BUỘC: TUYỆT ĐỐI KHÔNG chèn bất kỳ đường link, URL, tên miền (shopee, shp.ee, http...), số điện thoại hay lời kêu gọi bấm link mua hàng.\n"
         f"Chỉ trả đúng 1 dòng duy nhất gồm Tiêu đề + Hashtag, không giải thích thêm."
     )
     res = call_gemini(keys, [{"text": prompt}], json_mode=False)
     if res:
-        clean = re.sub(r"^[\"'*`]+|[\"'*`]+$", "", res.splitlines()[0].strip())
-        if len(clean) >= 4:
-            return clean[:220]
-    return base or "Chia sẻ hay mỗi ngày #reels #xuhuong"
+        raw_line = re.sub(r"^[\"'*`]+|[\"'*`]+$", "", res.splitlines()[0].strip())
+        # Lớp 2: Quét sạch lần cuối đầu ra của AI để bảo đảm 100% không lọt link
+        clean_ai = strip_urls_and_promo_links(raw_line)
+        if len(clean_ai) >= 4:
+            return clean_ai[:220]
+    return fallback_title
 
 
 def spin_shopee_comment(raw_comment: str, video_title: str, keys: List[str], enable_spin: bool) -> str:
@@ -714,7 +812,7 @@ def process_one_job(item: Dict[str, Any], gemini_keys: List[str], pa2_url: str) 
             final_title = (
                 rewrite_title_with_ai(orig_title, page["name"], gemini_keys)
                 if b3.get("ai_title", True)
-                else (orig_title or page["name"])
+                else (strip_urls_and_promo_links(orig_title) or page["name"])
             )
             final_comment = spin_shopee_comment(
                 job.get("comment_text") or "",
@@ -745,7 +843,7 @@ def process_one_job(item: Dict[str, Any], gemini_keys: List[str], pa2_url: str) 
                 dub_wav=dub_wav,
                 logo_img_path=logo_img_path,
             )
-            log("Đang render FFmpeg B2/B3 v1.1 chuẩn 9:16 H.264/AAC...")
+            log("Đang render FFmpeg B2/B3 v1.2 chuẩn 9:16 H.264/AAC...")
             pr = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
             if pr.returncode != 0 or not os.path.isfile(out_mp4) or os.path.getsize(out_mp4) < 20000:
                 raise RuntimeError(f"FFmpeg render lỗi: {(pr.stderr or '')[-240:]}")
