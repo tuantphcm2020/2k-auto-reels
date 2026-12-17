@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-2K Auto Reels Cloud — GitHub Actions Runner v1.2
+2K Auto Reels Cloud — GitHub Actions Runner v1.3
 Nâng cấp v1.1:
 - Hỗ trợ Logo Ảnh PNG/WebP/JPG tách nền (giải mã trực tiếp từ Cloudflare KV) & Logo Chữ
 - Hỗ trợ chỉnh Độ mờ Logo (Opacity 10-100%), Kích thước Logo (Scale 8-38%) và Vị trí Bay xung quanh (bounce DVD)
 - Sửa lớp phủ Gradient đáy thành dải chuyển sắc mượt thật sự (sinh ảnh PNG alpha gradient 0% -> 74% không cần thêm thư viện)
 - Khi để trống Logo Chữ & không có Logo Ảnh -> không chèn bất kỳ chữ nào lên video
 - Bộ lọc xóa sạch Link Shopee/URL 2 lớp cho Tiêu đề (trước khi đưa AI, cấm trong prompt & quét lại lần cuối kể cả khi tắt AI hoặc AI lỗi)
+- Tự cắt 2 khung hình video gửi Gemini Vision viết tiêu đề chuẩn sản phẩm nếu tiêu đề gốc trống hoặc chỉ có link
+- Tách độc lập hoàn toàn Chế độ Đổi giọng nói (Edge-TTS Nam/Nữ/Trẻ/Trầm, giữ nguyên nội dung) và Nút Hiện/Tắt phụ đề
 """
 
+import asyncio
 import base64
 import json
 import os
@@ -312,7 +315,8 @@ def call_gemini(keys: List[str], parts: List[Dict[str, Any]], json_mode: bool = 
 def strip_urls_and_promo_links(raw_text: str) -> str:
     """
     Bộ lọc xóa sạch 100% đường link (Shopee, shp.ee, bit.ly, http/https, tên miền trần...)
-    và cụm dẫn link mua hàng rác khỏi tiêu đề video gốc hoặc đầu ra của AI.
+    và mọi cụm dẫn mua hàng rác ("mua ở đây", "đặt mua ở đây nha", "link sp dưới cmt"...)
+    khỏi tiêu đề video gốc hoặc đầu ra của AI.
     """
     s = str(raw_text or "").replace("\r", " ").replace("\n", " ")
     if not s.strip():
@@ -338,23 +342,58 @@ def strip_urls_and_promo_links(raw_text: str) -> str:
         flags=re.I,
     )
 
-    # 4. Dọn các cụm dẫn link thừa bị đứt đuôi sau khi đã cắt URL
-    s = re.sub(
-        r"\b(?:link\s*(?:mua(?:\s*hàng|\s*sản\s*phẩm)?|sp|sản\s*phẩm|shopee)?(?:\s*(?:ở\s*đây|tại\s*đây|bên\s*dưới|dưới\s*cmt|dưới\s*bình\s*luận|trong\s*bio|ở\s*bio|bio))?|mua\s*(?:ngay\s*)?(?:tại\s*đây|ở\s*đây))\s*[:：\-–👉👇⬇️🔗🛒]*",
-        " ",
-        s,
-        flags=re.I,
+    # 4. Dọn các cụm dẫn link / kêu gọi mua hàng rác bị đứt đuôi sau khi cắt URL
+    promo_pats = (
+        r"\b(?:link\s*(?:mua(?:\s*hàng|\s*sản\s*phẩm)?|sp|sản\s*phẩm|shopee|chính\s*hãng)?(?:\s*(?:ở\s*đây|tại\s*đây|bên\s*dưới|ở\s*dưới|dưới\s*cmt|dưới\s*bình\s*luận|trong\s*bio|ở\s*bio|bio|nha|nhé|ạ))?)\s*[:：\-–👉👇⬇️🔗🛒]*",
+        r"\b(?:đặt\s*mua|săn\s*sale|mua\s*hàng|mua\s*ngay|mua|xem\s*giá|bấm\s*mua|inbox|ib)\s*(?:hàng|ngay|chính\s*hãng|giá\s*tốt|ưu\s*đãi)?\s*(?:ở\s*đây|tại\s*đây|bên\s*dưới|ở\s*dưới|dưới\s*cmt|dưới\s*bình\s*luận|trong\s*giỏ\s*hàng|giỏ\s*hàng|góc\s*trái)\s*(?:nha|nhé|ạ|nè|ngay)?\s*[:：\-–👉👇⬇️🔗🛒]*",
+        r"\b(?:xem|bấm|nhấn)\s*(?:ngay\s*)?(?:vào\s*)?(?:giỏ\s*hàng(?:\s*(?:ở\s*)?góc\s*trái)?|góc\s*trái|bình\s*luận|cmt)(?:\s*(?:bên\s*dưới|ở\s*dưới))?\s*(?:nha|nhé|ạ|nè)?\s*[:：\-–👉👇⬇️🔗🛒]*",
     )
+    for pp in promo_pats:
+        s = re.sub(pp, " ", s, flags=re.I)
 
     # 5. Xóa ngoặc rỗng, mũi tên/biểu tượng link thừa & chuẩn hóa khoảng trắng
     s = re.sub(r"\(\s*\)|\[\s*\]", " ", s)
-    s = re.sub(r"[🔗👇⬇️👉]+\s*$", "", s)
-    s = re.sub(r"\s+", " ", s).strip(" \t\r\n:：-–—|•·/\\")
+    s = re.sub(r"[🔗👇⬇️👉🛒]+\s*$", "", s)
+    s = re.sub(r"^\s*[🔗👇⬇️👉🛒]+", "", s)
+    s = re.sub(r"\s+", " ", s).strip(" \t\r\n:：-–—|•·/\\,.;!?")
     return s
 
 
-def rewrite_title_with_ai(orig_title: str, page_name: str, keys: List[str]) -> str:
-    # Lớp 1: Quét sạch mọi link Shopee / URL khỏi tiêu đề gốc trước khi đưa vào AI
+def extract_video_preview_frames_b64(src_mp4: str, duration: float, work_dir: str) -> List[str]:
+    """Cắt 2 khung hình đại diện (25% và 65% thời lượng, rộng 480px) để Gemini Vision nhìn sản phẩm khi tiêu đề gốc trống."""
+    frames: List[str] = []
+    if not src_mp4 or not os.path.isfile(src_mp4):
+        return frames
+    dur = max(2.0, float(duration or 6.0))
+    stamps = [max(0.4, dur * 0.25), max(1.0, dur * 0.65)]
+    for idx, ts in enumerate(stamps):
+        out_jpg = os.path.join(work_dir, f"vis_f{idx}.jpg")
+        try:
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-ss", f"{ts:.2f}", "-i", src_mp4,
+                    "-vframes", "1", "-vf", "scale='min(480,iw)':-2", "-q:v", "6", out_jpg,
+                ],
+                capture_output=True, timeout=15,
+            )
+            if os.path.isfile(out_jpg) and 1000 < os.path.getsize(out_jpg) < 250_000:
+                with open(out_jpg, "rb") as f:
+                    frames.append(base64.b64encode(f.read()).decode("ascii"))
+        except Exception:
+            continue
+    return frames
+
+
+def rewrite_title_with_ai(
+    orig_title: str,
+    page_name: str,
+    keys: List[str],
+    src_mp4: str = "",
+    duration: float = 0.0,
+    work_dir: str = "",
+    transcript_hint: str = "",
+) -> str:
+    # Lớp 1: Quét sạch mọi link Shopee / URL / cụm "mua ở đây" khỏi tiêu đề gốc
     clean_orig = strip_urls_and_promo_links(orig_title)[:180]
     tag = re.sub(r"[^a-zA-Z0-9]", "", page_name.lower()) or "reels"
     fallback_title = clean_orig if len(clean_orig) >= 4 else f"Chia sẻ hay mỗi ngày #{tag} #reels"
@@ -362,15 +401,38 @@ def rewrite_title_with_ai(orig_title: str, page_name: str, keys: List[str]) -> s
     if not keys:
         return fallback_title
 
-    safe_base = clean_orig or "Video review sản phẩm tiện ích"
-    prompt = (
-        f"Bạn là biên tập viên Facebook Reels cho kênh '{page_name}'.\n"
-        f'Tiêu đề gốc: "{safe_base}"\n'
-        f"Hãy viết lại 1 tiêu đề tiếng Việt mới hoàn toàn, tự nhiên, cuốn hút (<85 ký tự) kèm 3 hashtag sát chủ đề.\n"
-        f"QUY TẮC BẮT BUỘC: TUYỆT ĐỐI KHÔNG chèn bất kỳ đường link, URL, tên miền (shopee, shp.ee, http...), số điện thoại hay lời kêu gọi bấm link mua hàng.\n"
-        f"Chỉ trả đúng 1 dòng duy nhất gồm Tiêu đề + Hashtag, không giải thích thêm."
-    )
-    res = call_gemini(keys, [{"text": prompt}], json_mode=False)
+    parts: List[Dict[str, Any]] = []
+    # Nếu tiêu đề gốc rỗng hoặc quá ngắn (<8 ký tự, VD bài gốc chỉ ghi "mua ở đây + link shopee")
+    # -> Tự cắt 2 khung hình video gửi Gemini Vision nhìn sản phẩm thật để viết tiêu đề chuẩn 100%!
+    use_vision = len(clean_orig) < 8 and bool(src_mp4 and work_dir)
+    vision_frames = extract_video_preview_frames_b64(src_mp4, duration, work_dir) if use_vision else []
+
+    if vision_frames:
+        log(f"Tiêu đề gốc trống/chỉ có link -> dùng Gemini Vision nhìn {len(vision_frames)} khung hình video để viết tiêu đề!")
+        hint_line = f'Lời thoại trong video: "{transcript_hint[:200]}"\n' if transcript_hint else ""
+        prompt = (
+            f"Bạn là biên tập viên Facebook Reels cho kênh '{page_name}'.\n"
+            f"Hãy nhìn các khung hình cắt từ video dưới đây để nhận diện chính xác sản phẩm / chủ đề đang quay.\n"
+            f"{hint_line}"
+            f"Viết 1 tiêu đề tiếng Việt tự nhiên, hấp dẫn (<85 ký tự) đúng với sản phẩm trong hình, kèm 3 hashtag sát chủ đề.\n"
+            f"QUY TẮC BẮT BUỘC: TUYỆT ĐỐI KHÔNG chèn đường link, URL, tên miền, số điện thoại hay câu kêu gọi bấm link mua hàng.\n"
+            f"Chỉ trả đúng 1 dòng duy nhất gồm Tiêu đề + Hashtag."
+        )
+        parts.append({"text": prompt})
+        for fb64 in vision_frames:
+            parts.append({"inline_data": {"mime_type": "image/jpeg", "data": fb64}})
+    else:
+        safe_base = clean_orig or transcript_hint[:180] or "Video review sản phẩm tiện ích"
+        prompt = (
+            f"Bạn là biên tập viên Facebook Reels cho kênh '{page_name}'.\n"
+            f'Tiêu đề gốc: "{safe_base}"\n'
+            f"Hãy viết lại 1 tiêu đề tiếng Việt mới hoàn toàn, tự nhiên, cuốn hút (<85 ký tự) kèm 3 hashtag sát chủ đề.\n"
+            f"QUY TẮC BẮT BUỘC: TUYỆT ĐỐI KHÔNG chèn bất kỳ đường link, URL, tên miền (shopee, shp.ee, http...), số điện thoại hay lời kêu gọi bấm link mua hàng.\n"
+            f"Chỉ trả đúng 1 dòng duy nhất gồm Tiêu đề + Hashtag, không giải thích thêm."
+        )
+        parts.append({"text": prompt})
+
+    res = call_gemini(keys, parts, json_mode=False)
     if res:
         raw_line = re.sub(r"^[\"'*`]+|[\"'*`]+$", "", res.splitlines()[0].strip())
         # Lớp 2: Quét sạch lần cuối đầu ra của AI để bảo đảm 100% không lọt link
@@ -412,6 +474,49 @@ def sec_to_srt_ts(sec: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
+VOICE_PROFILES: Dict[str, Tuple[str, str, str]] = {
+    "vi_female": ("vi-VN-HoaiMyNeural", "+4%", "+0Hz"),
+    "vi_male": ("vi-VN-NamMinhNeural", "+4%", "+0Hz"),
+    "vi_female_bright": ("vi-VN-HoaiMyNeural", "+6%", "+6Hz"),
+    "vi_male_deep": ("vi-VN-NamMinhNeural", "+3%", "-6Hz"),
+}
+
+
+def _probe_audio_duration(audio_path: str) -> float:
+    try:
+        pr = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", audio_path],
+            capture_output=True, text=True, timeout=10,
+        )
+        return max(0.1, float((pr.stdout or "").strip() or 0.0))
+    except Exception:
+        return 0.0
+
+
+def _synthesize_tts_clip(text: str, voice_mode: str, out_mp3: str) -> bool:
+    """Ưu tiên tạo giọng Neural tự nhiên bằng Edge-TTS (Nam/Nữ/Trẻ/Trầm); dự phòng gTTS nếu mất kết nối Edge."""
+    voice_name, rate_str, pitch_str = VOICE_PROFILES.get(voice_mode, VOICE_PROFILES["vi_female"])
+    try:
+        import edge_tts
+
+        async def _gen() -> None:
+            comm = edge_tts.Communicate(text=text, voice=voice_name, rate=rate_str, pitch=pitch_str)
+            await comm.save(out_mp3)
+
+        asyncio.run(_gen())
+        if os.path.isfile(out_mp3) and os.path.getsize(out_mp3) > 400:
+            return True
+    except Exception as exc:
+        log(f"Edge-TTS warn ({str(exc)[:60]}), dùng dự phòng gTTS...")
+
+    try:
+        from gtts import gTTS
+        gTTS(text=text, lang="vi", slow=False).save(out_mp3)
+        return os.path.isfile(out_mp3) and os.path.getsize(out_mp3) > 400
+    except Exception:
+        return False
+
+
 def build_b3_sub_and_dub(
     src_mp4: str,
     trim_start: float,
@@ -419,9 +524,21 @@ def build_b3_sub_and_dub(
     target_lang: str,
     keys: List[str],
     work_dir: str,
-) -> Tuple[str, str]:
-    if not keys:
-        return "", ""
+    want_sub: bool = False,
+    voice_mode: str = "keep",
+) -> Tuple[str, str, str]:
+    """
+    B3 Độc lập v1.3 — Hỗ trợ đầy đủ cả 4 tổ hợp:
+    1. want_sub=False, voice_mode="keep"  -> Không chạy AI lời thoại.
+    2. want_sub=True,  voice_mode="keep"  -> Chép lời/dịch tạo .SRT hiện phụ đề, GIỮ NGUYÊN giọng gốc.
+    3. want_sub=False, voice_mode!="keep" -> Chép lời/dịch tạo giọng mới (Nam/Nữ Edge-TTS), KHÔNG hiện phụ đề.
+    4. want_sub=True,  voice_mode!="keep" -> Vừa hiện phụ đề .SRT vừa đổi giọng mới khớp timeline 100%.
+    Trả về (srt_path, dub_wav_path, transcript_summary).
+    """
+    need_dub = voice_mode in VOICE_PROFILES
+    if (not want_sub and not need_dub) or not keys:
+        return "", "", ""
+
     wav_path = os.path.join(work_dir, "b3_src.wav")
     try:
         subprocess.run(
@@ -432,18 +549,21 @@ def build_b3_sub_and_dub(
             capture_output=True, timeout=30,
         )
     except Exception:
-        return "", ""
+        return "", "", ""
 
     if not os.path.isfile(wav_path) or os.path.getsize(wav_path) < 2000 or os.path.getsize(wav_path) > 7_500_000:
-        return "", ""
+        return "", "", ""
 
     with open(wav_path, "rb") as f:
         audio_b64 = base64.b64encode(f.read()).decode("ascii")
 
     prompt = (
-        f"Nghe đoạn âm thanh dài {trim_dur:.1f} giây này, tách lời thoại theo mốc thời gian (giây) và dịch sang {target_lang}.\n"
-        f"QUY TẮC: Mỗi câu dịch tối đa 10 từ, tự nhiên kiểu review ngắn để lồng tiếng kịp nhịp.\n"
-        'Chỉ trả về mảng JSON hợp lệ: [{"start": 0.2, "end": 2.8, "trans": "câu dịch ngắn"}]'
+        f"Nghe đoạn âm thanh dài {trim_dur:.1f} giây này và tách lời thoại người nói theo đúng mốc thời gian (giây).\n"
+        f"- Nếu lời nói vốn đã là {target_lang}: chép lại CHÍNH XÁC nội dung đó, giữ nguyên ý nghĩa tự nhiên.\n"
+        f"- Nếu lời nói là ngôn ngữ khác (VD: tiếng Trung/Anh): dịch sang {target_lang} ngắn gọn, tự nhiên kiểu review.\n"
+        f"- QUY TẮC: Chia câu gọn gàng (mỗi câu tối đa 11 từ) để hiển thị phụ đề đẹp và lồng tiếng kịp nhịp.\n"
+        f"- Nếu đoạn âm thanh CHỈ có nhạc nền / không có lời người nói: trả về mảng rỗng [].\n"
+        'Chỉ trả về mảng JSON hợp lệ: [{"start": 0.2, "end": 2.8, "trans": "nội dung câu nói"}]'
     )
     raw = call_gemini(
         keys,
@@ -451,71 +571,83 @@ def build_b3_sub_and_dub(
         json_mode=True,
     )
     if not raw:
-        return "", ""
+        return "", "", ""
 
     cleaned = re.sub(r"```json\s*|```", "", raw, flags=re.I).strip()
     s_idx = cleaned.find("[")
     e_idx = cleaned.rfind("]")
     if s_idx == -1 or e_idx <= s_idx:
-        return "", ""
+        return "", "", ""
 
     try:
         items = json.loads(cleaned[s_idx : e_idx + 1])
     except Exception:
-        return "", ""
+        return "", "", ""
     if not isinstance(items, list) or not items:
-        return "", ""
+        return "", "", ""
 
-    from gtts import gTTS
-
-    valid_cues = []
-    tts_files = []
-    for idx, it in enumerate(items[:40]):
+    valid_cues: List[Tuple[float, float, str]] = []
+    for it in items[:45]:
         if not isinstance(it, dict):
             continue
         txt = str(it.get("trans") or it.get("orig") or "").strip()
         if not txt:
             continue
         st = max(0.0, float(it.get("start") or 0.0))
-        en = max(st + 0.7, min(trim_dur, float(it.get("end") or (st + 2.2))))
-        if st >= trim_dur - 0.3:
+        en = max(st + 0.65, min(trim_dur, float(it.get("end") or (st + 2.2))))
+        if st >= trim_dur - 0.25:
             continue
         valid_cues.append((st, en, txt))
 
-        mp3_i = os.path.join(work_dir, f"tts_{idx}.mp3")
-        try:
-            gTTS(text=txt, lang="vi", slow=False).save(mp3_i)
-            if os.path.isfile(mp3_i) and os.path.getsize(mp3_i) > 500:
-                tts_files.append((st, en, mp3_i))
-        except Exception:
-            pass
-
     if not valid_cues:
-        return "", ""
+        return "", "", ""
 
-    srt_path = os.path.join(work_dir, "b3_sub.srt")
-    with open(srt_path, "w", encoding="utf-8", newline="\n") as f:
-        for i, (st, en, txt) in enumerate(valid_cues, 1):
-            f.write(f"{i}\n{sec_to_srt_ts(st)} --> {sec_to_srt_ts(en)}\n{txt}\n\n")
+    # Sắp xếp mốc thời gian tăng dần để tránh lộn thứ tự phụ đề & giọng đọc
+    valid_cues.sort(key=lambda x: x[0])
+    transcript_summary = " ".join(c[2] for c in valid_cues)[:260]
 
+    # Chỉ xuất file .SRT khi người dùng TICK Hiện phụ đề!
+    srt_path = ""
+    if want_sub:
+        srt_path = os.path.join(work_dir, "b3_sub.srt")
+        with open(srt_path, "w", encoding="utf-8", newline="\n") as f:
+            for i, (st, en, txt) in enumerate(valid_cues, 1):
+                f.write(f"{i}\n{sec_to_srt_ts(st)} --> {sec_to_srt_ts(en)}\n{txt}\n\n")
+
+    # Chỉ tổng hợp giọng nói mới (Edge-TTS) khi người dùng CHỌN Đổi giọng (voice_mode != "keep")!
     dub_wav = ""
-    if tts_files:
-        dub_wav = os.path.join(work_dir, "b3_dub.wav")
-        cmd = ["ffmpeg", "-y", "-f", "lavfi", "-t", f"{trim_dur:.2f}", "-i", "anullsrc=r=44100:cl=stereo"]
-        fc_parts = []
-        mix_inputs = ["[0:a]"]
-        for i, (st, en, mp3_i) in enumerate(tts_files, 1):
-            cmd += ["-i", mp3_i]
-            delay_ms = int(round(st * 1000))
-            fc_parts.append(f"[{i}:a]atempo=1.12,adelay={delay_ms}|{delay_ms},volume=1.35[t{i}]")
-            mix_inputs.append(f"[t{i}]")
-        fc_parts.append(f"{''.join(mix_inputs)}amix=inputs={len(mix_inputs)}:duration=first:normalize=0[aout]")
-        cmd += ["-filter_complex", ";".join(fc_parts), "-map", "[aout]", "-ac", "2", "-ar", "44100", dub_wav]
-        pr = subprocess.run(cmd, capture_output=True, timeout=60)
-        if pr.returncode != 0 or not os.path.isfile(dub_wav):
-            dub_wav = ""
+    if need_dub:
+        tts_entries: List[Tuple[float, float, str]] = []
+        for idx, (st, en, txt) in enumerate(valid_cues):
+            mp3_i = os.path.join(work_dir, f"tts_{idx}.mp3")
+            if _synthesize_tts_clip(txt, voice_mode, mp3_i):
+                tts_entries.append((st, en, mp3_i))
 
-    return srt_path, dub_wav
+        if tts_entries:
+            dub_wav = os.path.join(work_dir, "b3_dub.wav")
+            cmd = ["ffmpeg", "-y", "-f", "lavfi", "-t", f"{trim_dur:.2f}", "-i", "anullsrc=r=44100:cl=stereo"]
+            fc_parts = []
+            mix_inputs = ["[0:a]"]
+            for i, (st, en, mp3_i) in enumerate(tts_entries, 1):
+                cmd += ["-i", mp3_i]
+                # Tự điều chỉnh tốc độ nhẹ (1.0 .. 1.38x) nếu câu đọc dài hơn khoảng trống tới câu kế tiếp -> chống nói đè lên nhau!
+                next_st = tts_entries[i][0] if i < len(tts_entries) else trim_dur
+                avail = max(0.7, next_st - st - 0.06)
+                clip_dur = _probe_audio_duration(mp3_i)
+                tempo = 1.0
+                if clip_dur > avail:
+                    tempo = min(1.38, max(1.0, clip_dur / avail))
+                delay_ms = int(round(st * 1000))
+                tempo_f = f"atempo={tempo:.3f}," if tempo > 1.02 else ""
+                fc_parts.append(f"[{i}:a]{tempo_f}adelay={delay_ms}|{delay_ms},volume=1.35[t{i}]")
+                mix_inputs.append(f"[t{i}]")
+            fc_parts.append(f"{''.join(mix_inputs)}amix=inputs={len(mix_inputs)}:duration=first:normalize=0[aout]")
+            cmd += ["-filter_complex", ";".join(fc_parts), "-map", "[aout]", "-ac", "2", "-ar", "44100", dub_wav]
+            pr = subprocess.run(cmd, capture_output=True, timeout=70)
+            if pr.returncode != 0 or not os.path.isfile(dub_wav):
+                dub_wav = ""
+
+    return srt_path, dub_wav, transcript_summary
 
 
 # =============================================================================
@@ -698,7 +830,7 @@ def build_ffmpeg_render_cmd(
     # 7. Âm thanh (Gốc / Lồng tiếng B3 / Im lặng)
     if dub_idx >= 0:
         if has_audio and b3.get("keep_orig_audio_when_dub"):
-            fc.append("[0:a]volume=0.20[aorig]")
+            fc.append("[0:a]volume=0.15[aorig]")
             fc.append(f"[aorig][{dub_idx}:a]amix=inputs=2:duration=first:normalize=0[aout]")
         else:
             fc.append(f"[{dub_idx}:a]acopy[aout]")
@@ -809,8 +941,38 @@ def process_one_job(item: Dict[str, Any], gemini_keys: List[str], pa2_url: str) 
             b2 = page.get("b2") or {}
             b3 = page.get("b3") or {}
 
+            voice_mode = str(b3.get("voice_mode") or ("vi_female" if b3.get("dub_enabled") else "keep"))
+            if voice_mode not in VOICE_PROFILES:
+                voice_mode = "keep"
+            want_sub = bool(b3.get("sub_enabled")) if "sub_enabled" in b3 else bool(b3.get("dub_enabled"))
+
+            srt_path, dub_wav, transcript_hint = "", "", ""
+            if want_sub or voice_mode != "keep":
+                total_dur = max(3.0, float(probe["duration"]))
+                ts = max(0.0, min(float(b2.get("trim_start") or 0.0), max(0.0, total_dur - 3.5))) if b2.get("enabled", True) else 0.0
+                td = max(3.0, min(88.0, total_dur - ts - (float(b2.get("trim_end") or 0.0) if b2.get("enabled", True) else 0.0)))
+                log(f"Đang chạy B3 (Phụ đề={'BẬT' if want_sub else 'Tắt'}, Giọng={voice_mode})...")
+                srt_path, dub_wav, transcript_hint = build_b3_sub_and_dub(
+                    src_mp4,
+                    ts,
+                    td,
+                    b3.get("target_lang") or "Tiếng Việt",
+                    gemini_keys,
+                    work_dir,
+                    want_sub=want_sub,
+                    voice_mode=voice_mode,
+                )
+
             final_title = (
-                rewrite_title_with_ai(orig_title, page["name"], gemini_keys)
+                rewrite_title_with_ai(
+                    orig_title,
+                    page["name"],
+                    gemini_keys,
+                    src_mp4=src_mp4,
+                    duration=float(probe["duration"]),
+                    work_dir=work_dir,
+                    transcript_hint=transcript_hint,
+                )
                 if b3.get("ai_title", True)
                 else (strip_urls_and_promo_links(orig_title) or page["name"])
             )
@@ -820,14 +982,6 @@ def process_one_job(item: Dict[str, Any], gemini_keys: List[str], pa2_url: str) 
                 gemini_keys,
                 bool(b3.get("ai_comment_spin", True)),
             )
-
-            srt_path, dub_wav = "", ""
-            if b3.get("dub_enabled"):
-                total_dur = max(3.0, float(probe["duration"]))
-                ts = max(0.0, min(float(b2.get("trim_start") or 0.0), max(0.0, total_dur - 3.5))) if b2.get("enabled", True) else 0.0
-                td = max(3.0, min(88.0, total_dur - ts - (float(b2.get("trim_end") or 0.0) if b2.get("enabled", True) else 0.0)))
-                log("Đang chạy B3: Tách lời -> Dịch phụ đề & Lồng tiếng Google TTS...")
-                srt_path, dub_wav = build_b3_sub_and_dub(src_mp4, ts, td, b3.get("target_lang") or "Tiếng Việt", gemini_keys, work_dir)
 
             logo_img_path = decode_data_url_image(b2.get("logo_img") or "", work_dir) if b2.get("enabled", True) else ""
 
@@ -843,7 +997,7 @@ def process_one_job(item: Dict[str, Any], gemini_keys: List[str], pa2_url: str) 
                 dub_wav=dub_wav,
                 logo_img_path=logo_img_path,
             )
-            log("Đang render FFmpeg B2/B3 v1.2 chuẩn 9:16 H.264/AAC...")
+            log("Đang render FFmpeg B2/B3 v1.3 chuẩn 9:16 H.264/AAC...")
             pr = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
             if pr.returncode != 0 or not os.path.isfile(out_mp4) or os.path.getsize(out_mp4) < 20000:
                 raise RuntimeError(f"FFmpeg render lỗi: {(pr.stderr or '')[-240:]}")
