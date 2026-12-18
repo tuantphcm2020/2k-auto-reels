@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-2K Auto Reels Cloud — GitHub Actions Runner v1.3
+2K Auto Reels Cloud — GitHub Actions Runner v1.4
 Nâng cấp v1.1:
 - Hỗ trợ Logo Ảnh PNG/WebP/JPG tách nền (giải mã trực tiếp từ Cloudflare KV) & Logo Chữ
 - Hỗ trợ chỉnh Độ mờ Logo (Opacity 10-100%), Kích thước Logo (Scale 8-38%) và Vị trí Bay xung quanh (bounce DVD)
@@ -10,6 +10,7 @@ Nâng cấp v1.1:
 - Bộ lọc xóa sạch Link Shopee/URL 2 lớp cho Tiêu đề (trước khi đưa AI, cấm trong prompt & quét lại lần cuối kể cả khi tắt AI hoặc AI lỗi)
 - Tự cắt 2 khung hình video gửi Gemini Vision viết tiêu đề chuẩn sản phẩm nếu tiêu đề gốc trống hoặc chỉ có link
 - Tách độc lập hoàn toàn Chế độ Đổi giọng nói (Edge-TTS Nam/Nữ/Trẻ/Trầm, giữ nguyên nội dung) và Nút Hiện/Tắt phụ đề
+- Nâng cấp chất lượng v1.4: Hỗ trợ xuất 2K (1440x2560), mở trần tải yt-dlp lên 2560px, phóng nét Lanczos + Unsharp + chuẩn nén CRF 18 (-preset faster) cho 1080p & 2K
 """
 
 import asyncio
@@ -207,8 +208,8 @@ def download_source_video(source_url: str, pa2_url: str, work_dir: str) -> Tuple
         "merge_output_format": "mp4",
         "http_headers": {"User-Agent": CHROME_UA, "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8"},
         "format": (
-            "bestvideo[ext=mp4][height<=1920]+bestaudio[ext=m4a]/"
-            "bestvideo[height<=1920]+bestaudio/best[ext=mp4]/best"
+            "bestvideo[ext=mp4][height<=2560]+bestaudio[ext=m4a]/"
+            "bestvideo[height<=2560]+bestaudio/best[ext=mp4]/best"
         ),
     }
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -675,8 +676,17 @@ def build_ffmpeg_render_cmd(
     logo_img_path: str = "",
 ) -> Tuple[List[str], float, float]:
     use_b2 = bool(b2.get("enabled", True))
-    quality = "1080p" if b2.get("quality") == "1080p" else "720p"
-    out_w, out_h = (1080, 1920) if quality == "1080p" else (720, 1280)
+    raw_q = str(b2.get("quality") or "720p").strip().lower()
+    if raw_q == "2k":
+        quality = "2k"
+        out_w, out_h = 1440, 2560
+    elif raw_q == "1080p":
+        quality = "1080p"
+        out_w, out_h = 1080, 1920
+    else:
+        quality = "720p"
+        out_w, out_h = 720, 1280
+    hi_sharp = quality in ("1080p", "2k")
 
     total_dur = max(3.0, float(probe.get("duration") or 10.0))
     trim_s = float(b2.get("trim_start") or 0.0) if use_b2 else 0.0
@@ -735,25 +745,34 @@ def build_ffmpeg_render_cmd(
     fg_w -= fg_w % 2
     fg_h -= fg_h % 2
 
+    sharp_vf = "unsharp=5:5:0.45:3:3:0.0" if hi_sharp else ""
+
     if mirror_on and margin_pct > 0:
-        bg_chain = f"[0:v]scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},hflip,boxblur=16:2"
+        bg_chain = f"[0:v]scale={out_w}:{out_h}:force_original_aspect_ratio=increase:flags=lanczos,crop={out_w}:{out_h},hflip,boxblur=16:2"
         if color_vf:
             bg_chain += "," + color_vf
         fc.append(bg_chain + "[bg]")
 
-        fg_parts = [f"scale={fg_w}:{fg_h}:force_original_aspect_ratio=decrease"]
+        fg_parts = [f"scale={fg_w}:{fg_h}:force_original_aspect_ratio=decrease:flags=lanczos"]
         if flip_vf:
             fg_parts.append(flip_vf)
         if color_vf:
             fg_parts.append(color_vf)
+        if sharp_vf:
+            fg_parts.append(sharp_vf)
         fc.append(f"[0:v]{','.join(fg_parts)}[fg]")
         fc.append("[bg][fg]overlay=(W-w)/2:(H-h)/2[v0]")
     else:
-        base_parts = [f"scale={out_w}:{out_h}:force_original_aspect_ratio=decrease", f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2:black"]
+        base_parts = [
+            f"scale={out_w}:{out_h}:force_original_aspect_ratio=decrease:flags=lanczos",
+            f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2:black",
+        ]
         if flip_vf:
             base_parts.append(flip_vf)
         if color_vf:
             base_parts.append(color_vf)
+        if sharp_vf:
+            base_parts.append(sharp_vf)
         fc.append(f"[0:v]{','.join(base_parts)}[v0]")
 
     cur_v = "v0"
@@ -797,7 +816,7 @@ def build_ffmpeg_render_cmd(
     if logo_idx >= 0:
         lw = max(48, int(round(out_w * logo_scale)))
         lw -= lw % 2
-        fc.append(f"[{logo_idx}:v]scale={lw}:-1,format=rgba,colorchannelmixer=aa={logo_op:.2f}[vlogo]")
+        fc.append(f"[{logo_idx}:v]scale={lw}:-1:flags=lanczos,format=rgba,colorchannelmixer=aa={logo_op:.2f}[vlogo]")
         if logo_pos == "bounce":
             vx = int(round(out_w * 0.14))
             vy = int(round(out_h * 0.055))
@@ -844,12 +863,16 @@ def build_ffmpeg_render_cmd(
     else:
         fc.append(f"[{silent_idx}:a]acopy[aout]")
 
+    v_preset = "faster" if hi_sharp else "veryfast"
+    v_crf = "18" if hi_sharp else "22"
+    a_bitrate = "192k" if hi_sharp else "128k"
+
     cmd += [
         "-filter_complex", ";".join(fc),
         "-map", "[vout]", "-map", "[aout]",
         "-map_metadata", "-1",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "128k", "-ar", "44100",
+        "-c:v", "libx264", "-preset", v_preset, "-crf", v_crf, "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", a_bitrate, "-ar", "44100",
         "-movflags", "+faststart",
         "-shortest",
         out_mp4,
@@ -885,7 +908,7 @@ def publish_facebook_reel_now(page_id: str, page_token: str, mp4_path: str, desc
                 "file_size": str(file_size),
                 "Content-Type": "application/octet-stream",
             },
-            timeout=180,
+            timeout=240,
         )
     d2 = r2.json() if r2.content else {}
     if not r2.ok or not d2.get("success"):
@@ -997,8 +1020,9 @@ def process_one_job(item: Dict[str, Any], gemini_keys: List[str], pa2_url: str) 
                 dub_wav=dub_wav,
                 logo_img_path=logo_img_path,
             )
-            log("Đang render FFmpeg B2/B3 v1.3 chuẩn 9:16 H.264/AAC...")
-            pr = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+            q_lbl = str(b2.get("quality") or "720p").upper()
+            log(f"Đang render FFmpeg B2/B3 v1.4 ({q_lbl} • Lanczos/CRF18) chuẩn 9:16 H.264/AAC...")
+            pr = subprocess.run(cmd, capture_output=True, text=True, timeout=360)
             if pr.returncode != 0 or not os.path.isfile(out_mp4) or os.path.getsize(out_mp4) < 20000:
                 raise RuntimeError(f"FFmpeg render lỗi: {(pr.stderr or '')[-240:]}")
 
