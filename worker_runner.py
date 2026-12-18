@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-2K Auto Reels Cloud — GitHub Actions Runner v1.4
+2K Auto Reels Cloud — GitHub Actions Runner v1.5
 Nâng cấp v1.1:
 - Hỗ trợ Logo Ảnh PNG/WebP/JPG tách nền (giải mã trực tiếp từ Cloudflare KV) & Logo Chữ
 - Hỗ trợ chỉnh Độ mờ Logo (Opacity 10-100%), Kích thước Logo (Scale 8-38%) và Vị trí Bay xung quanh (bounce DVD)
@@ -11,6 +11,7 @@ Nâng cấp v1.1:
 - Tự cắt 2 khung hình video gửi Gemini Vision viết tiêu đề chuẩn sản phẩm nếu tiêu đề gốc trống hoặc chỉ có link
 - Tách độc lập hoàn toàn Chế độ Đổi giọng nói (Edge-TTS Nam/Nữ/Trẻ/Trầm, giữ nguyên nội dung) và Nút Hiện/Tắt phụ đề
 - Nâng cấp chất lượng v1.4: Hỗ trợ xuất 2K (1440x2560), mở trần tải yt-dlp lên 2560px, phóng nét Lanczos + Unsharp + chuẩn nén CRF 18 (-preset faster) cho 1080p & 2K
+- Nâng cấp phụ đề v1.5: Xuất trực tiếp file .ASS chuẩn độ phân giải (PlayResX/PlayResY khớp 720p/1080p/2K), tùy chỉnh kiểu (viền không nền / bóng mềm / nền mờ trong suốt / nền tối), màu chữ, cỡ chữ (12-36) và vị trí dọc (15%-92%)
 """
 
 import asyncio
@@ -475,6 +476,123 @@ def sec_to_srt_ts(sec: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
+def sec_to_ass_ts(sec: float) -> str:
+    cs_tot = max(0, int(round(sec * 100)))
+    h = cs_tot // 360000
+    m = (cs_tot % 360000) // 6000
+    s = (cs_tot % 6000) // 100
+    cs = cs_tot % 100
+    return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
+
+
+def hex_to_ass_color(hex_rgb: str, alpha_hex: str = "00") -> str:
+    """Chuyển mã màu #RRGGBB sang định dạng ASS &HAABBGGRR (AA=00 là đục 100%, FF là trong suốt 100%)."""
+    s = str(hex_rgb or "#FFFFFF").strip().lstrip("#")
+    if len(s) != 6 or not re.fullmatch(r"[0-9A-Fa-f]{6}", s):
+        s = "FFFFFF"
+    rr, gg, bb = s[0:2].upper(), s[2:4].upper(), s[4:6].upper()
+    aa = str(alpha_hex or "00").upper()[:2].zfill(2)
+    return f"&H{aa}{bb}{gg}{rr}"
+
+
+def resolve_output_dims(b2: Dict[str, Any]) -> Tuple[str, int, int]:
+    raw_q = str(b2.get("quality") or "720p").strip().lower()
+    if raw_q == "2k":
+        return "2k", 1440, 2560
+    if raw_q == "1080p":
+        return "1080p", 1080, 1920
+    return "720p", 720, 1280
+
+
+def write_styled_ass_subtitles(
+    cues: List[Tuple[float, float, str]],
+    out_path: str,
+    out_w: int,
+    out_h: int,
+    b3: Dict[str, Any],
+) -> str:
+    """
+    Xuất file phụ đề .ASS có PlayResX/PlayResY khớp 100% độ phân giải xuất (720p / 1080p / 2K),
+    khắc phục hoàn toàn lỗi chữ quá to và nền đen thô của .SRT mặc định.
+    """
+    sub_style = str(b3.get("sub_style") or "outline").strip().lower()
+    if sub_style not in ("outline", "shadow", "glass", "box"):
+        sub_style = "outline"
+    sub_color = str(b3.get("sub_color") or "#FFFFFF").strip()
+    sub_size = max(12, min(36, int(round(float(b3.get("sub_size") or 20)))))
+    sub_pos_y = max(15, min(92, int(round(float(b3.get("sub_pos_y") or 78)))))
+
+    # Tỉ lệ cỡ chữ giống hệt khung Xem trước 9:16 trên web: fs = out_w * (sub_size / 480)
+    fs = max(16, int(round(out_w * (sub_size / 480.0))))
+    primary_ass = hex_to_ass_color(sub_color, "00")
+
+    if sub_style == "shadow":
+        border_style = 1
+        outline_ass = "&H55000000"
+        back_ass = "&H50000000"
+        outline_w = round(max(0.8, fs * 0.03), 1)
+        shadow_w = round(max(1.5, fs * 0.08), 1)
+    elif sub_style == "glass":
+        border_style = 3
+        outline_ass = "&H96000000"  # Nền mờ trong suốt nhẹ (~41% opacity)
+        back_ass = "&H00000000"
+        outline_w = round(max(4.0, fs * 0.22), 1)
+        shadow_w = 0.0
+    elif sub_style == "box":
+        border_style = 3
+        outline_ass = "&H40000000"  # Nền tối đậm dễ đọc (~75% opacity)
+        back_ass = "&H00000000"
+        outline_w = round(max(4.0, fs * 0.22), 1)
+        shadow_w = 0.0
+    else:
+        # outline: Viền chữ sắc nét, KHÔNG nền (mặc định đẹp nhất cho Reels)
+        border_style = 1
+        outline_ass = "&H00000000"
+        back_ass = "&H78000000"
+        outline_w = round(max(1.6, fs * 0.085), 1)
+        shadow_w = round(max(1.0, fs * 0.05), 1)
+
+    margin_l = max(24, int(round(out_w * 0.08)))
+    margin_r = margin_l
+    margin_v = max(16, min(int(out_h * 0.88), int(round(out_h * (100.0 - sub_pos_y) / 100.0))))
+
+    header = (
+        "[Script Info]\n"
+        "ScriptType: v4.00+\n"
+        f"PlayResX: {out_w}\n"
+        f"PlayResY: {out_h}\n"
+        "WrapStyle: 0\n"
+        "ScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+        "Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        f"Style: Default,Noto Sans,{fs},{primary_ass},&H000000FF,{outline_ass},{back_ass},"
+        f"-1,0,0,0,100,100,0,0,{border_style},{outline_w},{shadow_w},2,{margin_l},{margin_r},{margin_v},1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+
+    lines = [header]
+    for st, en, txt in cues:
+        clean_txt = (
+            str(txt or "")
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .replace("{", "(")
+            .replace("}", ")")
+            .replace("\n", "\\N")
+            .strip()
+        )
+        if not clean_txt:
+            continue
+        lines.append(f"Dialogue: 0,{sec_to_ass_ts(st)},{sec_to_ass_ts(en)},Default,,0,0,0,,{clean_txt}\n")
+
+    with open(out_path, "w", encoding="utf-8", newline="\n") as f:
+        f.writelines(lines)
+    return out_path
+
+
 VOICE_PROFILES: Dict[str, Tuple[str, str, str]] = {
     "vi_female": ("vi-VN-HoaiMyNeural", "+4%", "+0Hz"),
     "vi_male": ("vi-VN-NamMinhNeural", "+4%", "+0Hz"),
@@ -527,6 +645,9 @@ def build_b3_sub_and_dub(
     work_dir: str,
     want_sub: bool = False,
     voice_mode: str = "keep",
+    out_w: int = 1080,
+    out_h: int = 1920,
+    b3_cfg: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, str, str]:
     """
     B3 Độc lập v1.3 — Hỗ trợ đầy đủ cả 4 tổ hợp:
@@ -607,13 +728,16 @@ def build_b3_sub_and_dub(
     valid_cues.sort(key=lambda x: x[0])
     transcript_summary = " ".join(c[2] for c in valid_cues)[:260]
 
-    # Chỉ xuất file .SRT khi người dùng TICK Hiện phụ đề!
+    # Chỉ xuất file .ASS đúng kiểu dáng, màu, cỡ chữ và vị trí khi người dùng TICK Hiện phụ đề!
     srt_path = ""
     if want_sub:
-        srt_path = os.path.join(work_dir, "b3_sub.srt")
-        with open(srt_path, "w", encoding="utf-8", newline="\n") as f:
-            for i, (st, en, txt) in enumerate(valid_cues, 1):
-                f.write(f"{i}\n{sec_to_srt_ts(st)} --> {sec_to_srt_ts(en)}\n{txt}\n\n")
+        srt_path = write_styled_ass_subtitles(
+            valid_cues,
+            os.path.join(work_dir, "b3_sub.ass"),
+            out_w=out_w,
+            out_h=out_h,
+            b3=b3_cfg or {},
+        )
 
     # Chỉ tổng hợp giọng nói mới (Edge-TTS) khi người dùng CHỌN Đổi giọng (voice_mode != "keep")!
     dub_wav = ""
@@ -676,16 +800,7 @@ def build_ffmpeg_render_cmd(
     logo_img_path: str = "",
 ) -> Tuple[List[str], float, float]:
     use_b2 = bool(b2.get("enabled", True))
-    raw_q = str(b2.get("quality") or "720p").strip().lower()
-    if raw_q == "2k":
-        quality = "2k"
-        out_w, out_h = 1440, 2560
-    elif raw_q == "1080p":
-        quality = "1080p"
-        out_w, out_h = 1080, 1920
-    else:
-        quality = "720p"
-        out_w, out_h = 720, 1280
+    quality, out_w, out_h = resolve_output_dims(b2)
     hi_sharp = quality in ("1080p", "2k")
 
     total_dur = max(3.0, float(probe.get("duration") or 10.0))
@@ -796,8 +911,12 @@ def build_ffmpeg_render_cmd(
     # 4. In phụ đề Việt hóa B3 (nếu có) — đặt TRƯỚC bước setpts tốc độ
     if srt_path and os.path.isfile(srt_path):
         esc_srt = escape_sub_path(srt_path)
-        style = "FontName=Noto Sans,FontSize=15,Bold=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H80000000,BorderStyle=3,Outline=1,Alignment=2,MarginV=38"
-        fc.append(f"[{cur_v}]subtitles='{esc_srt}':force_style='{style}'[vsub]")
+        if srt_path.lower().endswith(".ass"):
+            # File .ASS đã mang sẵn PlayResX/PlayResY, kiểu viền/bóng/nền mờ, màu chữ, cỡ chữ & vị trí dọc chuẩn xác
+            fc.append(f"[{cur_v}]subtitles='{esc_srt}'[vsub]")
+        else:
+            style = "FontName=Noto Sans,FontSize=10,Bold=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H78000000,BorderStyle=1,Outline=1.5,Shadow=1,Alignment=2,MarginV=48"
+            fc.append(f"[{cur_v}]subtitles='{esc_srt}':force_style='{style}'[vsub]")
         cur_v = "vsub"
 
     # 5. Áp tốc độ & fps=30 trước khi chèn Logo bay (để thời gian `t` của chuyển động bay luôn đều mượt!)
@@ -969,12 +1088,14 @@ def process_one_job(item: Dict[str, Any], gemini_keys: List[str], pa2_url: str) 
                 voice_mode = "keep"
             want_sub = bool(b3.get("sub_enabled")) if "sub_enabled" in b3 else bool(b3.get("dub_enabled"))
 
+            _, out_w, out_h = resolve_output_dims(b2)
             srt_path, dub_wav, transcript_hint = "", "", ""
             if want_sub or voice_mode != "keep":
                 total_dur = max(3.0, float(probe["duration"]))
                 ts = max(0.0, min(float(b2.get("trim_start") or 0.0), max(0.0, total_dur - 3.5))) if b2.get("enabled", True) else 0.0
                 td = max(3.0, min(88.0, total_dur - ts - (float(b2.get("trim_end") or 0.0) if b2.get("enabled", True) else 0.0)))
-                log(f"Đang chạy B3 (Phụ đề={'BẬT' if want_sub else 'Tắt'}, Giọng={voice_mode})...")
+                sub_desc = f"BẬT ({b3.get('sub_style','outline')}, cỡ {b3.get('sub_size',20)}, Y={b3.get('sub_pos_y',78)}%)" if want_sub else "Tắt"
+                log(f"Đang chạy B3 (Phụ đề={sub_desc}, Giọng={voice_mode})...")
                 srt_path, dub_wav, transcript_hint = build_b3_sub_and_dub(
                     src_mp4,
                     ts,
@@ -984,6 +1105,9 @@ def process_one_job(item: Dict[str, Any], gemini_keys: List[str], pa2_url: str) 
                     work_dir,
                     want_sub=want_sub,
                     voice_mode=voice_mode,
+                    out_w=out_w,
+                    out_h=out_h,
+                    b3_cfg=b3,
                 )
 
             final_title = (
@@ -1021,7 +1145,7 @@ def process_one_job(item: Dict[str, Any], gemini_keys: List[str], pa2_url: str) 
                 logo_img_path=logo_img_path,
             )
             q_lbl = str(b2.get("quality") or "720p").upper()
-            log(f"Đang render FFmpeg B2/B3 v1.4 ({q_lbl} • Lanczos/CRF18) chuẩn 9:16 H.264/AAC...")
+            log(f"Đang render FFmpeg B2/B3 v1.5 ({q_lbl} • Lanczos/CRF18) chuẩn 9:16 H.264/AAC...")
             pr = subprocess.run(cmd, capture_output=True, text=True, timeout=360)
             if pr.returncode != 0 or not os.path.isfile(out_mp4) or os.path.getsize(out_mp4) < 20000:
                 raise RuntimeError(f"FFmpeg render lỗi: {(pr.stderr or '')[-240:]}")
