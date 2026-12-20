@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-2K Auto Reels Cloud — GitHub Actions Runner v1.7
+2K Auto Reels Cloud — GitHub Actions Runner v1.9
 Nâng cấp v1.1:
 - Hỗ trợ Logo Ảnh PNG/WebP/JPG tách nền (giải mã trực tiếp từ Cloudflare KV) & Logo Chữ
 - Hỗ trợ chỉnh Độ mờ Logo (Opacity 10-100%), Kích thước Logo (Scale 8-38%) và Vị trí Bay xung quanh (bounce DVD)
@@ -16,6 +16,13 @@ Nâng cấp v1.1:
   + Cấm tuyệt đối gọi PA2 Render cho mọi link Facebook (tránh PA2 cào nhầm video gợi ý trên feed)
   + Hỗ trợ Cookie Facebook phụ (tự động nhận diện Netscape .txt, JSON Cookie-Editor, hoặc chuỗi c_user;xs)
   + Thử đa cổng Facebook có khóa đối chiếu Video ID chặt chẽ: URL gốc -> watch/?v=ID -> plugins/video.php (embed) -> bóc JSON đúng khung ID
+- Nâng cấp v1.8:
+  + Tự giải mã link rút gọn Facebook (/share/r/, /share/v/, fb.watch) để lấy Video ID chính xác & báo rõ nguyên nhân lỗi link (không báo nhầm 'Cookie hết hạn')
+  + AI nhìn chuỗi khung hình theo mốc giây để tự tạo kịch bản phụ đề & lồng tiếng Edge-TTS cho video chỉ có nhạc nền (b3.visual_narration)
+- Nâng cấp v1.9 (AI xem trực tiếp video MP4 nén 480p cho video chỉ có nhạc nền):
+  + Nén đoạn video sang MP4 480p (2-3 fps, bỏ tiếng, CRF 32, kích thước chẵn tuyệt đối) để Gemini xem trọn vẹn chuyển động & chữ trên hình
+  + Cơ chế 3 tầng tự dự phòng: Gửi inline MP4 (<=12MB) -> Tự chuyển Gemini Files API (chờ ACTIVE + tự xóa file sau khi xong) -> Dự phòng cắt 4-10 ảnh JPEG
+  + Tự khử chồng lấn mốc thời gian giữa các câu phụ đề để chữ hiển thị và giọng đọc mượt mà hơn
 """
 
 import asyncio
@@ -519,6 +526,26 @@ def download_source_video(source_url: str, pa2_url: str, work_dir: str, fb_cooki
 
     # NHÁNH RIÊNG CHO FACEBOOK — CẤM GỌI PA2 100%!
     if expected_plat == "facebook":
+        # Nếu là link rút gọn (/share/r/..., /share/v/..., fb.watch/...) chưa thấy Video ID -> giải mã redirect lấy ID thật!
+        if not expected_id:
+            try:
+                rr = requests.get(
+                    src,
+                    headers={"User-Agent": CHROME_UA, "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8"},
+                    cookies=fb_cookie_dict or None,
+                    timeout=15,
+                    allow_redirects=True,
+                )
+                resolved_u = str(rr.url or "").strip()
+                if resolved_u and resolved_u != src:
+                    _, res_id = extract_expected_video_id(resolved_u)
+                    if res_id:
+                        expected_id = res_id
+                        log(f"[FB Redirect] Giải mã link rút gọn thành công -> ID={expected_id}")
+                        src = f"https://www.facebook.com/reel/{expected_id}/"
+            except Exception:
+                pass
+
         fb_candidates = [src]
         if expected_id:
             watch_u = f"https://www.facebook.com/watch/?v={expected_id}"
@@ -544,12 +571,15 @@ def download_source_video(source_url: str, pa2_url: str, work_dir: str, fb_cooki
             except Exception as exc:
                 fb_errs.append(f"Strict:{str(exc)[:90]}")
 
-        ck_hint = (
-            "Cookie Facebook phụ có thể đã hết hạn — hãy xuất lại Cookie mới dán vào tab ⚙️ Cấu hình."
-            if fb_cookie_file
-            else "Facebook đang chặn IP máy chủ GitHub / yêu cầu đăng nhập cho Reel này — hãy dán Cookie nick Facebook phụ vào tab ⚙️ Cấu hình (Web v1.7) để tải chuẩn 100% đúng video gốc!"
-        )
-        raise RuntimeError(f"{ck_hint} ({fb_errs[0] if fb_errs else 'No video found'})")
+        first_err = fb_errs[0] if fb_errs else "No video found"
+        err_low = " ".join(fb_errs).lower()
+        if not fb_cookie_file:
+            ck_hint = "Facebook đang chặn IP máy chủ GitHub / yêu cầu đăng nhập — hãy dán Cookie nick Facebook phụ vào tab ⚙️ Cấu hình."
+        elif any(k in err_low for k in ("checkpoint", "must log in", "login required", "registered users")):
+            ck_hint = "Nick Facebook phụ đang bị yêu cầu đăng nhập/checkpoint hoặc bài viết hạn chế độ tuổi/quyền xem."
+        else:
+            ck_hint = "Link video gốc này không tải được (có thể bài đã bị xóa, đặt Riêng tư/Nhóm kín, hoặc là bài ảnh — nếu Fanpage khác vẫn đăng bình thường thì Cookie phụ KHÔNG hết hạn)."
+        raise RuntimeError(f"{ck_hint} ({first_err})")
 
     pa2_enabled = bool(pa2_url and pa2_url.startswith("http") and pa2_url.lower() not in ("off", "none", "disabled"))
     prefer_pa2_first = pa2_enabled and expected_plat == "douyin"
@@ -636,7 +666,12 @@ def _discover_gemini_models(key: str) -> List[str]:
     return _DISCOVERED_MODELS_CACHE[key]
 
 
-def call_gemini(keys: List[str], parts: List[Dict[str, Any]], json_mode: bool = False) -> str:
+def call_gemini(
+    keys: List[str],
+    parts: List[Dict[str, Any]],
+    json_mode: bool = False,
+    timeout: int = 40,
+) -> str:
     if not keys:
         return ""
     payload: Dict[str, Any] = {"contents": [{"parts": parts}]}
@@ -652,8 +687,10 @@ def call_gemini(keys: List[str], parts: List[Dict[str, Any]], json_mode: bool = 
                 r = requests.post(
                     f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={urllib.parse.quote(key)}",
                     json=payload,
-                    timeout=40,
+                    timeout=timeout,
                 )
+                if r.status_code == 413:
+                    return ""
                 rj = r.json() if r.content else {}
                 text = (((rj.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [{}])[0].get("text") or ""
                 if r.ok and text:
@@ -662,6 +699,143 @@ def call_gemini(keys: List[str], parts: List[Dict[str, Any]], json_mode: bool = 
                     break
             except Exception:
                 continue
+    return ""
+
+
+def call_gemini_with_video_file(
+    keys: List[str],
+    mp4_path: str,
+    prompt: str,
+    json_mode: bool = True,
+    timeout: int = 120,
+) -> str:
+    """
+    Tải video MP4 nén lên Gemini Files API (giao thức resumable), chờ trạng thái ACTIVE,
+    gọi generateContent bằng ĐÚNG API Key đã upload, và LUÔN xóa file trên máy chủ Gemini trong khối finally.
+    """
+    if not keys or not mp4_path or not os.path.isfile(mp4_path):
+        return ""
+    file_size = os.path.getsize(mp4_path)
+    if file_size < 10_000 or file_size > 45_000_000:
+        return ""
+
+    gen_cfg = (
+        {"temperature": 0.25, "maxOutputTokens": 4096, "responseMimeType": "application/json"}
+        if json_mode
+        else {"temperature": 0.65, "maxOutputTokens": 512}
+    )
+
+    for key in keys:
+        qkey = urllib.parse.quote(key)
+        file_name = ""
+        try:
+            # 1. Khởi tạo phiên upload resumable
+            r_start = requests.post(
+                f"https://generativelanguage.googleapis.com/upload/v1beta/files?key={qkey}",
+                headers={
+                    "X-Goog-Upload-Protocol": "resumable",
+                    "X-Goog-Upload-Command": "start",
+                    "X-Goog-Upload-Header-Content-Length": str(file_size),
+                    "X-Goog-Upload-Header-Content-Type": "video/mp4",
+                    "Content-Type": "application/json",
+                },
+                json={"file": {"display_name": "2kar_narration.mp4"}},
+                timeout=30,
+            )
+            if r_start.status_code in (401, 403):
+                continue
+            upload_url = r_start.headers.get("x-goog-upload-url") or ""
+            if not r_start.ok or not upload_url:
+                continue
+
+            # 2. Đẩy toàn bộ bytes MP4 & chốt phiên
+            with open(mp4_path, "rb") as f:
+                r_up = requests.post(
+                    upload_url,
+                    headers={
+                        "Content-Length": str(file_size),
+                        "X-Goog-Upload-Offset": "0",
+                        "X-Goog-Upload-Command": "upload, finalize",
+                    },
+                    data=f,
+                    timeout=120,
+                )
+            if not r_up.ok:
+                continue
+            up_json = r_up.json() if r_up.content else {}
+            f_obj = up_json.get("file") or up_json
+            file_name = str(f_obj.get("name") or "").strip()
+            file_uri = str(f_obj.get("uri") or "").strip()
+            state = str(f_obj.get("state") or "").upper()
+            if not file_name or not file_uri:
+                continue
+
+            res_path = file_name if file_name.startswith("files/") else f"files/{file_name}"
+
+            # 3. Chờ Gemini xử lý video sang trạng thái ACTIVE (tối đa ~60 giây)
+            for _ in range(24):
+                if state == "ACTIVE":
+                    break
+                if state == "FAILED":
+                    break
+                time.sleep(2.5)
+                r_st = requests.get(
+                    f"https://generativelanguage.googleapis.com/v1beta/{res_path}?key={qkey}",
+                    timeout=15,
+                )
+                if not r_st.ok:
+                    break
+                st_obj = (r_st.json() or {}) if r_st.content else {}
+                st_file = st_obj.get("file") or st_obj
+                state = str(st_file.get("state") or "").upper()
+                if st_file.get("uri"):
+                    file_uri = str(st_file["uri"]).strip()
+
+            if state != "ACTIVE" or not file_uri:
+                log(f"[Gemini Files API] Video chưa ACTIVE (state={state or 'UNKNOWN'}), chuyển dự phòng...")
+                continue
+
+            # 4. Gọi generateContent bằng chính API Key sở hữu file_uri đó
+            payload = {
+                "contents": [
+                    {
+                        "parts": [
+                            {"file_data": {"mime_type": "video/mp4", "file_uri": file_uri}},
+                            {"text": prompt},
+                        ]
+                    }
+                ],
+                "generationConfig": gen_cfg,
+            }
+            models = _discover_gemini_models(key)
+            for model in models:
+                try:
+                    r_gen = requests.post(
+                        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={qkey}",
+                        json=payload,
+                        timeout=timeout,
+                    )
+                    rj = r_gen.json() if r_gen.content else {}
+                    text = (((rj.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [{}])[0].get("text") or ""
+                    if r_gen.ok and text:
+                        return text.strip()
+                    if r_gen.status_code in (401, 403):
+                        break
+                except Exception:
+                    continue
+        except Exception as exc:
+            log(f"[Gemini Files API] Lỗi tạm ({str(exc)[:80]}), thử key/phương án tiếp...")
+        finally:
+            # LUÔN dọn file đã upload trên máy chủ Gemini để không tồn đọng bộ nhớ
+            if file_name:
+                try:
+                    del_path = file_name if file_name.startswith("files/") else f"files/{file_name}"
+                    requests.delete(
+                        f"https://generativelanguage.googleapis.com/v1beta/{del_path}?key={qkey}",
+                        timeout=10,
+                    )
+                except Exception:
+                    pass
     return ""
 
 
@@ -987,6 +1161,305 @@ def _synthesize_tts_clip(text: str, voice_mode: str, out_mp3: str) -> bool:
         return False
 
 
+INLINE_VIDEO_MAX_BYTES = 12 * 1024 * 1024  # 12 MB raw (~16 MB base64, an toàn dưới trần 20 MB của Gemini)
+
+
+def _parse_gemini_cue_json(raw: str, trim_dur: float) -> List[Tuple[float, float, str]]:
+    if not raw:
+        return []
+    cleaned = re.sub(r"```json\s*|```", "", raw, flags=re.I).strip()
+    s_idx = cleaned.find("[")
+    e_idx = cleaned.rfind("]")
+    if s_idx == -1 or e_idx <= s_idx:
+        return []
+    try:
+        items = json.loads(cleaned[s_idx : e_idx + 1])
+    except Exception:
+        return []
+    if not isinstance(items, list) or not items:
+        return []
+
+    out: List[Tuple[float, float, str]] = []
+    for it in items[:45]:
+        if not isinstance(it, dict):
+            continue
+        txt = str(it.get("trans") or it.get("orig") or it.get("text") or "").strip()
+        if not txt:
+            continue
+        try:
+            st = max(0.0, float(it.get("start") or 0.0))
+            en = max(st + 0.65, min(trim_dur, float(it.get("end") or (st + 2.4))))
+        except Exception:
+            continue
+        if st >= trim_dur - 0.25:
+            continue
+        out.append((st, en, txt))
+
+    if not out:
+        return []
+
+    # Sắp xếp tăng dần & tự cắt mép chống chồng lấn thời gian giữa 2 câu phụ đề liên tiếp
+    out.sort(key=lambda x: x[0])
+    sanitized: List[Tuple[float, float, str]] = []
+    for idx, (st, en, txt) in enumerate(out):
+        if idx + 1 < len(out):
+            nxt_st = out[idx + 1][0]
+            if en > nxt_st - 0.05:
+                en = max(st + 0.35, nxt_st - 0.05)
+        en = min(trim_dur, en)
+        if en > st + 0.15:
+            sanitized.append((st, en, txt))
+    return sanitized
+
+
+def _compute_480p_even_dims(src_w: int, src_h: int) -> Tuple[int, int]:
+    """Tính kích thước chẵn chuẩn 480p (cạnh ngắn <= 480, cạnh dài <= 960) — tuyệt đối tránh lỗi số lẻ của libx264."""
+    if src_w <= 0 or src_h <= 0:
+        return 480, -2
+    short_side = min(src_w, src_h)
+    if short_side > 480:
+        sc = 480.0 / short_side
+        tw = int(round(src_w * sc))
+        th = int(round(src_h * sc))
+    else:
+        tw, th = src_w, src_h
+
+    long_side = max(tw, th)
+    if long_side > 960:
+        sc2 = 960.0 / long_side
+        tw = int(round(tw * sc2))
+        th = int(round(th * sc2))
+
+    tw = max(64, tw - (tw % 2))
+    th = max(64, th - (th % 2))
+    return tw, th
+
+
+def _compress_video_for_ai(
+    src_mp4: str,
+    trim_start: float,
+    trim_dur: float,
+    work_dir: str,
+    src_w: int = 0,
+    src_h: int = 0,
+) -> str:
+    """
+    Nén đoạn video cần phân tích sang MP4 480p (2-3 fps, bỏ tiếng -an, CRF 32)
+    để gửi trực tiếp cho Gemini xem trọn vẹn diễn biến & chữ trên màn hình.
+    """
+    out_mp4 = os.path.join(work_dir, "ai_preview_480p.mp4")
+    if os.path.isfile(out_mp4):
+        try:
+            os.remove(out_mp4)
+        except Exception:
+            pass
+
+    ai_fps = 3 if trim_dur <= 35.0 else 2
+    tw, th = _compute_480p_even_dims(src_w, src_h)
+    scale_expr = f"scale={tw}:{th}" if th > 0 else "scale=480:-2"
+    vf = f"fps={ai_fps},{scale_expr}"
+
+    cmd = [
+        "ffmpeg", "-y",
+        "-ss", f"{trim_start:.2f}",
+        "-t", f"{trim_dur:.2f}",
+        "-i", src_mp4,
+        "-an",
+        "-vf", vf,
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "32",
+        "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart",
+        out_mp4,
+    ]
+    try:
+        pr = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+        if pr.returncode == 0 and os.path.isfile(out_mp4) and os.path.getsize(out_mp4) > 10_000:
+            mb = os.path.getsize(out_mp4) / 1048576.0
+            log(f"[B3 Video 480p] Đã nén video gửi AI ({tw}x{th if th > 0 else 'auto'}, {ai_fps}fps, {mb:.2f} MB)")
+            return out_mp4
+        log(f"[B3 Video 480p] Nén thất bại: {(pr.stderr or '')[-160:]}")
+    except Exception as exc:
+        log(f"[B3 Video 480p] Ngoại lệ khi nén: {str(exc)[:120]}")
+    return ""
+
+
+def _build_visual_narration_prompt(
+    trim_dur: float,
+    target_lang: str,
+    page_name: str,
+    orig_title: str,
+    is_video_mode: bool,
+    frame_count: int = 0,
+) -> str:
+    clean_hint = strip_urls_and_promo_links(orig_title)[:140]
+    target_lines = max(3, min(14, int(round(trim_dur / 2.7))))
+    source_desc = (
+        "Hãy xem toàn bộ đoạn video dưới đây (chú ý kỹ sản phẩm, từng thao tác test/sử dụng, kết quả trước-sau và các dòng chữ xuất hiện trên màn hình)"
+        if is_video_mode
+        else f"Hãy nhìn lần lượt {frame_count} khung hình theo đúng mốc giây dưới đây"
+    )
+    return (
+        f"Bạn là người review sản phẩm / biên tập viên Facebook Reels cho kênh '{page_name or 'Review'}'.\n"
+        f"Video này dài {trim_dur:.1f} giây và CHỈ CÓ NHẠC NỀN (không có lời người nói).\n"
+        + (f'Gợi ý tiêu đề gốc: "{clean_hint}"\n' if clean_hint else "")
+        + f"{source_desc} để viết lời bình {target_lang} review cuốn hút, CHÍNH XÁC sát nội dung thật, tự nhiên như người thật đang thuyết minh theo từng cảnh.\n"
+        f"QUY TẮC BẮT BUỘC:\n"
+        f"- Tạo khoảng {target_lines} câu ngắn trải đều từ 0.3s đến {max(1.5, trim_dur - 0.3):.1f}s (mỗi câu dài 2.0-3.2 giây, KHÔNG chồng lấn thời gian, khớp đúng cảnh đang diễn ra ở giây đó).\n"
+        f"- Mỗi câu tối đa 11 từ, ngôn ngữ gần gũi, mô tả đúng sản phẩm và thao tác thực tế trong video (TUYỆT ĐỐI không bịa chi tiết không có trong hình).\n"
+        f"- Câu đầu tiên gây tò mò (hook); câu cuối cùng kêu gọi xem link ở bình luận một cách tự nhiên.\n"
+        f"- TUYỆT ĐỐI KHÔNG đọc hay viết đường link URL, số điện thoại.\n"
+        'Chỉ trả về mảng JSON hợp lệ: [{"start": 0.3, "end": 2.9, "trans": "câu lời bình ngắn gọn"}]'
+    )
+
+
+def _generate_visual_narration_frames(
+    src_mp4: str,
+    trim_start: float,
+    trim_dur: float,
+    target_lang: str,
+    keys: List[str],
+    work_dir: str,
+    page_name: str = "",
+    orig_title: str = "",
+) -> List[Tuple[float, float, str]]:
+    """Lớp dự phòng cuối: cắt đều 4..10 khung hình JPEG nếu không gửi được video MP4."""
+    num_frames = max(4, min(10, int(round(trim_dur / 3.0))))
+    step = trim_dur / num_frames
+    frame_parts: List[Dict[str, Any]] = []
+    frame_count = 0
+
+    for i in range(num_frames):
+        rel_t = min(max(0.2, (i + 0.5) * step), max(0.3, trim_dur - 0.2))
+        abs_t = trim_start + rel_t
+        jpg_p = os.path.join(work_dir, f"vnar_f{i}.jpg")
+        try:
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-ss", f"{abs_t:.2f}", "-i", src_mp4,
+                    "-vframes", "1", "-vf", "scale='min(440,iw)':-2", "-q:v", "6", jpg_p,
+                ],
+                capture_output=True, timeout=15,
+            )
+            if os.path.isfile(jpg_p) and 800 < os.path.getsize(jpg_p) < 220_000:
+                with open(jpg_p, "rb") as f:
+                    b64 = base64.b64encode(f.read()).decode("ascii")
+                frame_parts.append({"text": f"[Khung hình tại mốc {rel_t:.1f} giây]"})
+                frame_parts.append({"inline_data": {"mime_type": "image/jpeg", "data": b64}})
+                frame_count += 1
+        except Exception:
+            continue
+
+    if frame_count < 2:
+        return []
+
+    log(f"[B3 Dự phòng Ảnh] Đã cắt {frame_count} khung hình JPEG, đang viết kịch bản...")
+    prompt = _build_visual_narration_prompt(
+        trim_dur=trim_dur,
+        target_lang=target_lang,
+        page_name=page_name,
+        orig_title=orig_title,
+        is_video_mode=False,
+        frame_count=frame_count,
+    )
+    raw = call_gemini(keys, [{"text": prompt}] + frame_parts, json_mode=True, timeout=60)
+    cues = _parse_gemini_cue_json(raw, trim_dur)
+    if cues:
+        log(f"[B3 Dự phòng Ảnh] Tạo thành công {len(cues)} câu kịch bản lồng tiếng & phụ đề!")
+    return cues
+
+
+def _generate_visual_narration_cues(
+    src_mp4: str,
+    trim_start: float,
+    trim_dur: float,
+    target_lang: str,
+    keys: List[str],
+    work_dir: str,
+    page_name: str = "",
+    orig_title: str = "",
+    src_w: int = 0,
+    src_h: int = 0,
+) -> List[Tuple[float, float, str]]:
+    """
+    Chế độ AI xem trực tiếp video MP4 nén 480p (dành cho video CHỈ CÓ NHẠC NỀN / không lời thoại) v1.9:
+    - Tầng 1: Nén MP4 480p (2-3fps, bỏ tiếng, CRF 32) -> gửi inline base64 nếu <= 12 MB (nhanh, 1 request).
+    - Tầng 2: Nếu file > 12 MB hoặc gửi inline lỗi -> tải lên Gemini Files API (chờ ACTIVE + tự xóa sau khi xong).
+    - Tầng 3: Dự phòng cuối -> cắt 4-10 ảnh JPEG theo mốc giây nếu cả 2 tầng video không khả dụng.
+    """
+    if not keys or trim_dur < 2.0:
+        return []
+
+    ai_mp4 = _compress_video_for_ai(src_mp4, trim_start, trim_dur, work_dir, src_w=src_w, src_h=src_h)
+    try:
+        if ai_mp4 and os.path.isfile(ai_mp4):
+            fsize = os.path.getsize(ai_mp4)
+            prompt = _build_visual_narration_prompt(
+                trim_dur=trim_dur,
+                target_lang=target_lang,
+                page_name=page_name,
+                orig_title=orig_title,
+                is_video_mode=True,
+            )
+
+            # Tầng 1: Inline video/mp4 base64 (<= 12 MB)
+            if fsize <= INLINE_VIDEO_MAX_BYTES:
+                try:
+                    log(f"[B3 Video 480p -> Tầng 1 Inline] Đang gửi video {fsize/1048576:.2f} MB cho Gemini xem...")
+                    with open(ai_mp4, "rb") as f:
+                        vid_b64 = base64.b64encode(f.read()).decode("ascii")
+                    raw = call_gemini(
+                        keys,
+                        [
+                            {"inline_data": {"mime_type": "video/mp4", "data": vid_b64}},
+                            {"text": prompt},
+                        ],
+                        json_mode=True,
+                        timeout=120,
+                    )
+                    cues = _parse_gemini_cue_json(raw, trim_dur)
+                    if cues:
+                        log(f"[B3 Video 480p -> Tầng 1 Inline] Tạo thành công {len(cues)} câu kịch bản chuẩn theo video!")
+                        return cues
+                    log("[B3 Video 480p -> Tầng 1 Inline] Không nhận được kịch bản hợp lệ, chuyển sang Tầng 2 (Files API)...")
+                except Exception as exc:
+                    log(f"[B3 Video 480p -> Tầng 1 Inline] Lỗi ({str(exc)[:80]}), chuyển sang Tầng 2 (Files API)...")
+            else:
+                log(f"[B3 Video 480p] File {fsize/1048576:.2f} MB > 12 MB -> chuyển thẳng sang Tầng 2 (Gemini Files API)...")
+
+            # Tầng 2: Gemini Files API (hỗ trợ video dài/nặng hơn, tự động xóa file sau khi xong)
+            try:
+                log("[B3 Video 480p -> Tầng 2 Files API] Đang upload video lên Gemini Files API...")
+                raw_f = call_gemini_with_video_file(keys, ai_mp4, prompt, json_mode=True, timeout=120)
+                cues_f = _parse_gemini_cue_json(raw_f, trim_dur)
+                if cues_f:
+                    log(f"[B3 Video 480p -> Tầng 2 Files API] Tạo thành công {len(cues_f)} câu kịch bản chuẩn theo video!")
+                    return cues_f
+                log("[B3 Video 480p -> Tầng 2 Files API] Không nhận được kịch bản hợp lệ, chuyển sang Tầng 3 (Ảnh JPEG)...")
+            except Exception as exc:
+                log(f"[B3 Video 480p -> Tầng 2 Files API] Lỗi ({str(exc)[:80]}), chuyển sang Tầng 3 (Ảnh JPEG)...")
+    finally:
+        # Dọn ngay file MP4 480p tạm để giải phóng ổ cứng trước bước render FFmpeg 2K
+        if ai_mp4 and os.path.isfile(ai_mp4):
+            try:
+                os.remove(ai_mp4)
+            except Exception:
+                pass
+
+    # Tầng 3: Dự phòng cắt 4-10 khung hình JPEG
+    return _generate_visual_narration_frames(
+        src_mp4=src_mp4,
+        trim_start=trim_start,
+        trim_dur=trim_dur,
+        target_lang=target_lang,
+        keys=keys,
+        work_dir=work_dir,
+        page_name=page_name,
+        orig_title=orig_title,
+    )
+
+
 def build_b3_sub_and_dub(
     src_mp4: str,
     trim_start: float,
@@ -999,19 +1472,27 @@ def build_b3_sub_and_dub(
     out_w: int = 1080,
     out_h: int = 1920,
     b3_cfg: Optional[Dict[str, Any]] = None,
+    page_name: str = "",
+    orig_title: str = "",
+    src_w: int = 0,
+    src_h: int = 0,
 ) -> Tuple[str, str, str]:
     """
-    B3 Độc lập v1.3 — Hỗ trợ đầy đủ cả 4 tổ hợp:
+    B3 Độc lập v1.8 — Hỗ trợ đầy đủ cả 4 tổ hợp + AI nhìn hình tạo lời bình cho video chỉ có nhạc nền:
     1. want_sub=False, voice_mode="keep"  -> Không chạy AI lời thoại.
-    2. want_sub=True,  voice_mode="keep"  -> Chép lời/dịch tạo .SRT hiện phụ đề, GIỮ NGUYÊN giọng gốc.
-    3. want_sub=False, voice_mode!="keep" -> Chép lời/dịch tạo giọng mới (Nam/Nữ Edge-TTS), KHÔNG hiện phụ đề.
-    4. want_sub=True,  voice_mode!="keep" -> Vừa hiện phụ đề .SRT vừa đổi giọng mới khớp timeline 100%.
+    2. want_sub=True,  voice_mode="keep"  -> Chép lời/dịch (hoặc AI nhìn hình nếu chỉ có nhạc nền) tạo .ASS hiện phụ đề, GIỮ NGUYÊN âm gốc.
+    3. want_sub=False, voice_mode!="keep" -> Tạo giọng mới Edge-TTS Nam/Nữ, KHÔNG hiện phụ đề.
+    4. want_sub=True,  voice_mode!="keep" -> Vừa hiện phụ đề .ASS vừa lồng giọng mới khớp timeline 100%.
     Trả về (srt_path, dub_wav_path, transcript_summary).
     """
     need_dub = voice_mode in VOICE_PROFILES
     if (not want_sub and not need_dub) or not keys:
         return "", "", ""
 
+    allow_visual_narration = bool((b3_cfg or {}).get("visual_narration"))
+    valid_cues: List[Tuple[float, float, str]] = []
+
+    # Bước 1: Thử tách lời thoại có sẵn từ âm thanh gốc (nếu video có audio)
     wav_path = os.path.join(work_dir, "b3_src.wav")
     try:
         subprocess.run(
@@ -1022,55 +1503,41 @@ def build_b3_sub_and_dub(
             capture_output=True, timeout=30,
         )
     except Exception:
-        return "", "", ""
+        pass
 
-    if not os.path.isfile(wav_path) or os.path.getsize(wav_path) < 2000 or os.path.getsize(wav_path) > 7_500_000:
-        return "", "", ""
+    if os.path.isfile(wav_path) and 2000 <= os.path.getsize(wav_path) <= 7_500_000:
+        with open(wav_path, "rb") as f:
+            audio_b64 = base64.b64encode(f.read()).decode("ascii")
 
-    with open(wav_path, "rb") as f:
-        audio_b64 = base64.b64encode(f.read()).decode("ascii")
+        prompt = (
+            f"Nghe đoạn âm thanh dài {trim_dur:.1f} giây này và tách lời thoại người nói theo đúng mốc thời gian (giây).\n"
+            f"- Nếu lời nói vốn đã là {target_lang}: chép lại CHÍNH XÁC nội dung đó, giữ nguyên ý nghĩa tự nhiên.\n"
+            f"- Nếu lời nói là ngôn ngữ khác (VD: tiếng Trung/Anh): dịch sang {target_lang} ngắn gọn, tự nhiên kiểu review.\n"
+            f"- QUY TẮC: Chia câu gọn gàng (mỗi câu tối đa 11 từ) để hiển thị phụ đề đẹp và lồng tiếng kịp nhịp.\n"
+            f"- Nếu đoạn âm thanh CHỈ có nhạc nền / tiếng động / lời bài hát (không có giọng người thuyết minh): trả về mảng rỗng [].\n"
+            'Chỉ trả về mảng JSON hợp lệ: [{"start": 0.2, "end": 2.8, "trans": "nội dung câu nói"}]'
+        )
+        raw = call_gemini(
+            keys,
+            [{"text": prompt}, {"inline_data": {"mime_type": "audio/wav", "data": audio_b64}}],
+            json_mode=True,
+        )
+        valid_cues = _parse_gemini_cue_json(raw, trim_dur)
 
-    prompt = (
-        f"Nghe đoạn âm thanh dài {trim_dur:.1f} giây này và tách lời thoại người nói theo đúng mốc thời gian (giây).\n"
-        f"- Nếu lời nói vốn đã là {target_lang}: chép lại CHÍNH XÁC nội dung đó, giữ nguyên ý nghĩa tự nhiên.\n"
-        f"- Nếu lời nói là ngôn ngữ khác (VD: tiếng Trung/Anh): dịch sang {target_lang} ngắn gọn, tự nhiên kiểu review.\n"
-        f"- QUY TẮC: Chia câu gọn gàng (mỗi câu tối đa 11 từ) để hiển thị phụ đề đẹp và lồng tiếng kịp nhịp.\n"
-        f"- Nếu đoạn âm thanh CHỈ có nhạc nền / không có lời người nói: trả về mảng rỗng [].\n"
-        'Chỉ trả về mảng JSON hợp lệ: [{"start": 0.2, "end": 2.8, "trans": "nội dung câu nói"}]'
-    )
-    raw = call_gemini(
-        keys,
-        [{"text": prompt}, {"inline_data": {"mime_type": "audio/wav", "data": audio_b64}}],
-        json_mode=True,
-    )
-    if not raw:
-        return "", "", ""
-
-    cleaned = re.sub(r"```json\s*|```", "", raw, flags=re.I).strip()
-    s_idx = cleaned.find("[")
-    e_idx = cleaned.rfind("]")
-    if s_idx == -1 or e_idx <= s_idx:
-        return "", "", ""
-
-    try:
-        items = json.loads(cleaned[s_idx : e_idx + 1])
-    except Exception:
-        return "", "", ""
-    if not isinstance(items, list) or not items:
-        return "", "", ""
-
-    valid_cues: List[Tuple[float, float, str]] = []
-    for it in items[:45]:
-        if not isinstance(it, dict):
-            continue
-        txt = str(it.get("trans") or it.get("orig") or "").strip()
-        if not txt:
-            continue
-        st = max(0.0, float(it.get("start") or 0.0))
-        en = max(st + 0.65, min(trim_dur, float(it.get("end") or (st + 2.2))))
-        if st >= trim_dur - 0.25:
-            continue
-        valid_cues.append((st, en, txt))
+    # Bước 2: Nếu video không có lời thoại (chỉ có nhạc nền / im lặng) và đã bật visual_narration -> AI nhìn hình tạo kịch bản!
+    if not valid_cues and allow_visual_narration:
+        valid_cues = _generate_visual_narration_cues(
+            src_mp4=src_mp4,
+            trim_start=trim_start,
+            trim_dur=trim_dur,
+            target_lang=target_lang,
+            keys=keys,
+            work_dir=work_dir,
+            page_name=page_name,
+            orig_title=orig_title,
+            src_w=src_w,
+            src_h=src_h,
+        )
 
     if not valid_cues:
         return "", "", ""
@@ -1446,7 +1913,8 @@ def process_one_job(item: Dict[str, Any], gemini_keys: List[str], pa2_url: str, 
                 ts = max(0.0, min(float(b2.get("trim_start") or 0.0), max(0.0, total_dur - 3.5))) if b2.get("enabled", True) else 0.0
                 td = max(3.0, min(88.0, total_dur - ts - (float(b2.get("trim_end") or 0.0) if b2.get("enabled", True) else 0.0)))
                 sub_desc = f"BẬT ({b3.get('sub_style','outline')}, cỡ {b3.get('sub_size',20)}, Y={b3.get('sub_pos_y',78)}%)" if want_sub else "Tắt"
-                log(f"Đang chạy B3 (Phụ đề={sub_desc}, Giọng={voice_mode})...")
+                vnar_desc = "BẬT" if b3.get("visual_narration") else "Tắt"
+                log(f"Đang chạy B3 (Phụ đề={sub_desc}, Giọng={voice_mode}, AI bình nhạc nền={vnar_desc})...")
                 srt_path, dub_wav, transcript_hint = build_b3_sub_and_dub(
                     src_mp4,
                     ts,
@@ -1459,6 +1927,10 @@ def process_one_job(item: Dict[str, Any], gemini_keys: List[str], pa2_url: str, 
                     out_w=out_w,
                     out_h=out_h,
                     b3_cfg=b3,
+                    page_name=page["name"],
+                    orig_title=orig_title,
+                    src_w=int(probe.get("width") or 0),
+                    src_h=int(probe.get("height") or 0),
                 )
 
             final_title = (
@@ -1496,7 +1968,7 @@ def process_one_job(item: Dict[str, Any], gemini_keys: List[str], pa2_url: str, 
                 logo_img_path=logo_img_path,
             )
             q_lbl = str(b2.get("quality") or "720p").upper()
-            log(f"Đang render FFmpeg B2/B3 v1.7 ({q_lbl} • Lanczos/CRF18) chuẩn 9:16 H.264/AAC...")
+            log(f"Đang render FFmpeg B2/B3 v1.9 ({q_lbl} • Lanczos/CRF18) chuẩn 9:16 H.264/AAC...")
             pr = subprocess.run(cmd, capture_output=True, text=True, timeout=360)
             if pr.returncode != 0 or not os.path.isfile(out_mp4) or os.path.getsize(out_mp4) < 20000:
                 raise RuntimeError(f"FFmpeg render lỗi: {(pr.stderr or '')[-240:]}")
