@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-2K Auto Reels Cloud — GitHub Actions Runner v1.6
+2K Auto Reels Cloud — GitHub Actions Runner v1.7
 Nâng cấp v1.1:
 - Hỗ trợ Logo Ảnh PNG/WebP/JPG tách nền (giải mã trực tiếp từ Cloudflare KV) & Logo Chữ
 - Hỗ trợ chỉnh Độ mờ Logo (Opacity 10-100%), Kích thước Logo (Scale 8-38%) và Vị trí Bay xung quanh (bounce DVD)
@@ -12,7 +12,10 @@ Nâng cấp v1.1:
 - Tách độc lập hoàn toàn Chế độ Đổi giọng nói (Edge-TTS Nam/Nữ/Trẻ/Trầm, giữ nguyên nội dung) và Nút Hiện/Tắt phụ đề
 - Nâng cấp chất lượng v1.4: Hỗ trợ xuất 2K (1440x2560), mở trần tải yt-dlp lên 2560px, phóng nét Lanczos + Unsharp + chuẩn nén CRF 18 (-preset faster) cho 1080p & 2K
 - Nâng cấp phụ đề v1.5: Xuất trực tiếp file .ASS chuẩn độ phân giải (PlayResX/PlayResY khớp 720p/1080p/2K), tùy chỉnh kiểu (viền không nền / bóng mềm / nền mờ trong suốt / nền tối), màu chữ, cỡ chữ (12-36) và vị trí dọc (15%-92%)
-- Vá khẩn cấp chống đăng nhầm video lạ v1.6: Ưu tiên yt-dlp cô lập trước PA2 (chỉ dùng PA2 cho Douyin hoặc dự phòng có kiểm chứng), cấm bốc entries[0] từ feed/playlist, khóa đối chiếu Video ID chặt chẽ & chặn link sản phẩm Shopee nạp nhầm
+- Vá khẩn cấp chống đăng nhầm video lạ v1.6-v1.7:
+  + Cấm tuyệt đối gọi PA2 Render cho mọi link Facebook (tránh PA2 cào nhầm video gợi ý trên feed)
+  + Hỗ trợ Cookie Facebook phụ (tự động nhận diện Netscape .txt, JSON Cookie-Editor, hoặc chuỗi c_user;xs)
+  + Thử đa cổng Facebook có khóa đối chiếu Video ID chặt chẽ: URL gốc -> watch/?v=ID -> plugins/video.php (embed) -> bóc JSON đúng khung ID
 """
 
 import asyncio
@@ -219,10 +222,93 @@ def _clean_temp_downloads(work_dir: str, out_mp4: str) -> None:
                 pass
 
 
-def _download_via_ytdlp(source_url: str, expected_plat: str, expected_id: str, work_dir: str, out_mp4: str) -> Tuple[str, str]:
+def prepare_fb_cookie_file(raw_cookies: str, work_dir: str) -> Tuple[str, Dict[str, str]]:
+    """
+    Chuẩn hóa Cookie Facebook phụ thành file Netscape cookies.txt cho yt-dlp và dict cho requests.
+    Hỗ trợ tự động cả 3 định dạng phổ biến:
+    1) Netscape HTTP Cookie File (Get cookies.txt LOCALLY)
+    2) JSON array (Cookie-Editor / EditThisCookie)
+    3) Chuỗi header thô (c_user=...; xs=...; datr=...)
+    """
+    s = str(raw_cookies or "").strip()
+    if not s:
+        return "", {}
+
+    cookie_rows: List[Tuple[str, str, str, str, str, str, str]] = []
+    cookie_dict: Dict[str, str] = {}
+
+    # Định dạng 1: JSON array
+    if s.startswith("[") or s.startswith("{"):
+        try:
+            parsed = json.loads(s)
+            if isinstance(parsed, dict) and isinstance(parsed.get("cookies"), list):
+                parsed = parsed["cookies"]
+            if isinstance(parsed, list):
+                for c in parsed:
+                    if not isinstance(c, dict):
+                        continue
+                    name = str(c.get("name") or "").strip()
+                    val = str(c.get("value") or "").strip()
+                    if not name:
+                        continue
+                    dom = str(c.get("domain") or ".facebook.com").strip()
+                    if not dom.startswith("."):
+                        dom = "." + dom
+                    path = str(c.get("path") or "/").strip() or "/"
+                    sec = "TRUE" if c.get("secure", True) else "FALSE"
+                    exp = str(int(float(c.get("expirationDate") or c.get("expiry") or (time.time() + 86400 * 180))))
+                    cookie_rows.append((dom, "TRUE", path, sec, exp, name, val))
+                    cookie_dict[name] = val
+        except Exception:
+            pass
+
+    # Định dạng 2: Netscape cookies.txt (các dòng cách nhau bằng Tab)
+    if not cookie_rows and ("\t" in s or "# Netscape" in s):
+        for ln in s.splitlines():
+            line = ln.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) >= 7:
+                dom, inc_sub, path, sec, exp, name, val = parts[:7]
+                cookie_rows.append((dom, inc_sub, path, sec, exp, name, val))
+                cookie_dict[name.strip()] = val.strip()
+
+    # Định dạng 3: Chuỗi cookie header thô (c_user=123; xs=abc; ...)
+    if not cookie_rows and "=" in s:
+        exp_default = str(int(time.time() + 86400 * 180))
+        for part in re.split(r"[;\n]+", s):
+            p = part.strip()
+            if "=" not in p:
+                continue
+            k, v = p.split("=", 1)
+            k, v = k.strip(), v.strip()
+            if k and v and re.fullmatch(r"[A-Za-z0-9_.-]+", k):
+                cookie_rows.append((".facebook.com", "TRUE", "/", "TRUE", exp_default, k, v))
+                cookie_dict[k] = v
+
+    if not cookie_rows:
+        return "", {}
+
+    ck_path = os.path.join(work_dir, "fb_cookies.txt")
+    with open(ck_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("# Netscape HTTP Cookie File\n")
+        for row in cookie_rows:
+            f.write("\t".join(row) + "\n")
+    return ck_path, cookie_dict
+
+
+def _download_via_ytdlp(
+    target_url: str,
+    expected_plat: str,
+    expected_id: str,
+    work_dir: str,
+    out_mp4: str,
+    cookie_file: str = "",
+) -> Tuple[str, str]:
     _clean_temp_downloads(work_dir, out_mp4)
     tmpl = os.path.join(work_dir, "ydl_src.%(ext)s")
-    ydl_opts = {
+    ydl_opts: Dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
@@ -237,14 +323,14 @@ def _download_via_ytdlp(source_url: str, expected_plat: str, expected_id: str, w
             "bestvideo[height<=2560]+bestaudio/best[ext=mp4]/best"
         ),
     }
+    if cookie_file and os.path.isfile(cookie_file) and expected_plat == "facebook":
+        ydl_opts["cookiefile"] = cookie_file
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        # Bước 1: Chỉ trích xuất metadata trước (download=False) để KIỂM CHỨNG ĐÚNG VIDEO rồi mới tải!
-        info = ydl.extract_info(source_url, download=False)
+        info = ydl.extract_info(target_url, download=False)
         if not info:
             raise RuntimeError("yt-dlp không đọc được thông tin video.")
 
-        # CHỐNG TẢI NHẦM FEED/PLAYLIST: Nếu trả về nhiều video đề xuất -> HỦY NGAY!
         if info.get("_type") == "playlist" or ("entries" in info and info["entries"] is not None):
             entries = [e for e in (info.get("entries") or []) if e]
             if len(entries) != 1:
@@ -255,14 +341,12 @@ def _download_via_ytdlp(source_url: str, expected_plat: str, expected_id: str, w
 
         got_id = str(info.get("id") or "").strip()
         got_webpage = str(info.get("webpage_url") or "")
-        # ĐỐI CHIẾU CHẶT CHẼ VIDEO ID GỐC!
         if expected_id and got_id:
             if expected_id not in got_id and got_id not in expected_id and expected_id not in got_webpage:
                 raise RuntimeError(
                     f"CHẶN AN TOÀN: Video tải về có ID ({got_id}) KHÔNG KHỚP với ID gốc ({expected_id})!"
                 )
 
-        # Kiểm tra trang chủ/feed Facebook bị redirect khi link chết
         if expected_plat == "facebook" and got_webpage:
             low_wp = got_webpage.lower()
             if any(bad in low_wp for bad in ("/login", "/checkpoint", "/reels/?", "facebook.com/?")):
@@ -285,6 +369,84 @@ def _download_via_ytdlp(source_url: str, expected_plat: str, expected_id: str, w
     raise RuntimeError("yt-dlp tải xong nhưng không tạo được file MP4 hợp lệ.")
 
 
+def _extract_id_scoped_fb_stream_url(html_text: str, expected_id: str) -> str:
+    """
+    Chỉ bóc link luồng MP4 (browser_native_hd_url / playable_url_quality_hd / playable_url)
+    nằm SÁT NGAY CẠNH đúng expected_id trong HTML Facebook — tuyệt đối KHÔNG bốc link video gợi ý khác trên trang!
+    """
+    if not html_text or not expected_id:
+        return ""
+    id_pat = re.compile(rf'(?:"id"|"video_id"|"videoId")\s*:\s*"{re.escape(expected_id)}"')
+    url_keys = (
+        "browser_native_hd_url",
+        "playable_url_quality_hd",
+        "hd_src_no_ratelimit",
+        "hd_src",
+        "browser_native_sd_url",
+        "playable_url",
+        "sd_src_no_ratelimit",
+        "sd_src",
+    )
+    for m in id_pat.finditer(html_text):
+        # Chỉ tìm trong cửa sổ hẹp 3.500 ký tự xung quanh đúng node chứa expected_id
+        lo = max(0, m.start() - 600)
+        hi = min(len(html_text), m.end() + 3500)
+        chunk = html_text[lo:hi]
+        for key in url_keys:
+            um = re.search(rf'"{key}"\s*:\s*"(https?:\\?/\\?/[^"]+)"', chunk)
+            if um:
+                raw_u = um.group(1).replace("\\/", "/").replace("\\u0025", "%").replace("\\u0026", "&")
+                if raw_u.startswith("http") and ".mp4" in raw_u.lower():
+                    return raw_u
+    return ""
+
+
+def _download_fb_strict_html(expected_id: str, cookie_dict: Dict[str, str], work_dir: str, out_mp4: str) -> Tuple[str, str]:
+    """Dự phòng bóc trực tiếp HTML Facebook CÓ KHÓA CHẶT ĐÚNG ID (không bao giờ lấy video gợi ý)."""
+    if not expected_id:
+        raise RuntimeError("Không có Video ID rõ ràng để bóc HTML an toàn.")
+    headers = {
+        "User-Agent": CHROME_UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "none",
+    }
+    urls_to_try = [
+        f"https://www.facebook.com/watch/?v={expected_id}",
+        f"https://www.facebook.com/reel/{expected_id}/",
+        f"https://www.facebook.com/plugins/video.php?href={urllib.parse.quote(f'https://www.facebook.com/reel/{expected_id}/', safe='')}",
+    ]
+    for page_u in urls_to_try:
+        try:
+            r = requests.get(page_u, headers=headers, cookies=cookie_dict or None, timeout=25, allow_redirects=True)
+            if not r.ok or not r.text:
+                continue
+            stream_u = _extract_id_scoped_fb_stream_url(r.text, expected_id)
+            if not stream_u:
+                continue
+            log(f"[FB-Strict] Khớp luồng MP4 của đúng ID={expected_id}, đang tải...")
+            _clean_temp_downloads(work_dir, out_mp4)
+            with requests.get(stream_u, headers={"User-Agent": CHROME_UA, "Referer": "https://www.facebook.com/"}, stream=True, timeout=90) as resp:
+                if resp.ok:
+                    with open(out_mp4, "wb") as f:
+                        for chunk in resp.iter_content(chunk_size=131072):
+                            if chunk:
+                                f.write(chunk)
+            if os.path.isfile(out_mp4) and os.path.getsize(out_mp4) > 20000:
+                probe = ffprobe_video(out_mp4)
+                if probe["ok"]:
+                    tm = re.search(r'<meta[^>]+property="og:title"[^>]+content="([^"]+)"', r.text)
+                    title = (tm.group(1) if tm else "").strip()
+                    if title.lower() in ("facebook", "video", "reels"):
+                        title = ""
+                    log(f"[FB-Strict] Tải thành công đúng ID={expected_id} ({probe['width']}x{probe['height']}, {probe['duration']:.1f}s)")
+                    return out_mp4, title
+        except Exception:
+            continue
+    raise RuntimeError("FB-Strict không tìm thấy luồng MP4 khớp chính xác ID gốc.")
+
+
 def _download_via_pa2(source_url: str, pa2_url: str, expected_plat: str, expected_id: str, work_dir: str, out_mp4: str) -> Tuple[str, str]:
     _clean_temp_downloads(work_dir, out_mp4)
     log(f"[PA2] Đang bóc tách nguồn qua PA2 ({pa2_url})...")
@@ -293,8 +455,6 @@ def _download_via_pa2(source_url: str, pa2_url: str, expected_plat: str, expecte
     if not (d.get("ok") and (d.get("localPath") or d.get("videoUrl"))):
         raise RuntimeError(f"PA2 trả lỗi: {d.get('message') or d.get('error') or f'HTTP {r.status_code}'}")
 
-    # KIỂM CHỨNG CHỐNG NHẦM VIDEO TRÊN PA2:
-    # Nếu link có ID rõ ràng (VD: Facebook Reel ID), kiểm tra chéo các trường PA2 trả về nếu có ID khác biệt!
     pa2_meta_blob = " ".join(str(d.get(k) or "") for k in ("id", "videoId", "canonicalUrl", "resolvedUrl", "sourceUrl", "url"))
     if expected_id:
         pa2_found_ids = re.findall(r"\b\d{10,22}\b", pa2_meta_blob)
@@ -330,14 +490,18 @@ def _download_via_pa2(source_url: str, pa2_url: str, expected_plat: str, expecte
     raise RuntimeError("PA2 không trả được file MP4 hợp lệ.")
 
 
-def download_source_video(source_url: str, pa2_url: str, work_dir: str) -> Tuple[str, str]:
+def download_source_video(source_url: str, pa2_url: str, work_dir: str, fb_cookies_raw: str = "") -> Tuple[str, str]:
     """
     Trả về (local_mp4_path, extracted_title).
-    Thứ tự an toàn v1.6:
-    - Chặn link bán hàng Shopee bị nạp nhầm làm link video.
-    - Với Facebook / TikTok / YouTube / Instagram: BẮT BUỘC ưu tiên yt-dlp cô lập 100% trước (có đối chiếu Video ID)
-      để tránh PA2 Render dùng chung trả nhầm video gợi ý hoặc lẫn file cache!
-    - Chỉ ưu tiên PA2 cho Douyin (vì yt-dlp thường bị Douyin chặn cookie), và vẫn cho phép tắt hẳn PA2 nếu cấu hình ghi 'off'.
+    Quy trình an toàn tuyệt đối v1.7:
+    - Chặn link bán hàng Shopee nạp nhầm làm link video.
+    - Với FACEBOOK: CẤM TUYỆT ĐỐI gửi sang PA2 Render (nguyên nhân chính gây tải nhầm video gợi ý lạ!).
+      Thay vào đó chạy lần lượt:
+      1) yt-dlp URL gốc (có Cookie FB phụ nếu đã nạp) + đối chiếu Video ID
+      2) yt-dlp watch/?v=ID và plugins/video.php (embed) + đối chiếu Video ID
+      3) Bóc HTML khóa chặt đúng node chứa expected_id
+    - Với DOUYIN: ưu tiên PA2 trước rồi yt-dlp.
+    - Với TikTok/YouTube/Instagram: ưu tiên yt-dlp trước (có đối chiếu ID) rồi dự phòng PA2.
     """
     src = str(source_url or "").strip()
     log(f"Link video nguồn: {src}")
@@ -347,6 +511,45 @@ def download_source_video(source_url: str, pa2_url: str, work_dir: str) -> Tuple
     out_mp4 = os.path.join(work_dir, "source.mp4")
     expected_plat, expected_id = extract_expected_video_id(src)
     log(f"Nhận diện nền tảng={expected_plat or 'khác'} | Expected Video ID={expected_id or '(rút gọn)'}")
+
+    fb_cookie_file, fb_cookie_dict = ("", {})
+    if expected_plat == "facebook" and fb_cookies_raw:
+        fb_cookie_file, fb_cookie_dict = prepare_fb_cookie_file(fb_cookies_raw, work_dir)
+        log(f"Cookie Facebook phụ: {'ĐÃ NẠP (' + str(len(fb_cookie_dict)) + ' trường)' if fb_cookie_file else 'không hợp lệ'}")
+
+    # NHÁNH RIÊNG CHO FACEBOOK — CẤM GỌI PA2 100%!
+    if expected_plat == "facebook":
+        fb_candidates = [src]
+        if expected_id:
+            watch_u = f"https://www.facebook.com/watch/?v={expected_id}"
+            embed_u = f"https://www.facebook.com/plugins/video.php?href={urllib.parse.quote(f'https://www.facebook.com/reel/{expected_id}/', safe='')}"
+            if watch_u not in fb_candidates:
+                fb_candidates.append(watch_u)
+            fb_candidates.append(embed_u)
+
+        fb_errs: List[str] = []
+        for idx, cand_u in enumerate(fb_candidates, 1):
+            try:
+                log(f"[FB Cổng {idx}/{len(fb_candidates)}] Thử yt-dlp: {cand_u[:85]}")
+                return _download_via_ytdlp(cand_u, "facebook", expected_id, work_dir, out_mp4, cookie_file=fb_cookie_file)
+            except Exception as exc:
+                msg = str(exc)
+                fb_errs.append(f"C{idx}:{msg[:95]}")
+                if "CHẶN AN TOÀN" in msg:
+                    raise RuntimeError(msg)
+
+        if expected_id:
+            try:
+                return _download_fb_strict_html(expected_id, fb_cookie_dict, work_dir, out_mp4)
+            except Exception as exc:
+                fb_errs.append(f"Strict:{str(exc)[:90]}")
+
+        ck_hint = (
+            "Cookie Facebook phụ có thể đã hết hạn — hãy xuất lại Cookie mới dán vào tab ⚙️ Cấu hình."
+            if fb_cookie_file
+            else "Facebook đang chặn IP máy chủ GitHub / yêu cầu đăng nhập cho Reel này — hãy dán Cookie nick Facebook phụ vào tab ⚙️ Cấu hình (Web v1.7) để tải chuẩn 100% đúng video gốc!"
+        )
+        raise RuntimeError(f"{ck_hint} ({fb_errs[0] if fb_errs else 'No video found'})")
 
     pa2_enabled = bool(pa2_url and pa2_url.startswith("http") and pa2_url.lower() not in ("off", "none", "disabled"))
     prefer_pa2_first = pa2_enabled and expected_plat == "douyin"
@@ -368,12 +571,10 @@ def download_source_video(source_url: str, pa2_url: str, work_dir: str) -> Tuple
         except Exception as exc:
             err_s = str(exc)
             errs.append(f"yt-dlp: {err_s[:120]}")
-            # Nếu bị CHẶN AN TOÀN do sai ID hoặc link trỏ về feed -> DỪNG NGAY, không gọi PA2 tránh đăng video lạ!
-            if "CHẶN AN TOÀN" in err_s or "danh sách/feed" in err_s or "trang chủ/đăng nhập" in err_s:
+            if "CHẶN AN TOÀN" in err_s or "danh sách/feed" in err_s:
                 raise RuntimeError(err_s)
-            log(f"yt-dlp không tải được ({err_s[:100]}), kiểm tra dự phòng PA2...")
+            log(f"yt-dlp không tải được ({err_s[:100]}), thử dự phòng PA2...")
 
-        # Với link Facebook có thể bị PA2 cào nhầm Reels gợi ý trong HTML, chỉ fallback PA2 nếu KHÔNG phải lỗi link chết/riêng tư
         if pa2_enabled:
             try:
                 return _download_via_pa2(src, pa2_url, expected_plat, expected_id, work_dir, out_mp4)
@@ -1217,7 +1418,7 @@ def report_job(payload: Dict[str, Any]) -> None:
         log(f"Cảnh báo không gửi được report về Worker: {exc}")
 
 
-def process_one_job(item: Dict[str, Any], gemini_keys: List[str], pa2_url: str) -> None:
+def process_one_job(item: Dict[str, Any], gemini_keys: List[str], pa2_url: str, fb_cookies: str = "") -> None:
     job = item["job"]
     page = item["page"]
     job_id = job["id"]
@@ -1225,7 +1426,7 @@ def process_one_job(item: Dict[str, Any], gemini_keys: List[str], pa2_url: str) 
 
     with tempfile.TemporaryDirectory(prefix="2kar_") as work_dir:
         try:
-            src_mp4, orig_title = download_source_video(job["source_url"], pa2_url, work_dir)
+            src_mp4, orig_title = download_source_video(job["source_url"], pa2_url, work_dir, fb_cookies_raw=fb_cookies)
             probe = ffprobe_video(src_mp4)
             if not probe["ok"]:
                 raise RuntimeError("Video nguồn bị lỗi hoặc quá ngắn (<1.5s).")
@@ -1295,7 +1496,7 @@ def process_one_job(item: Dict[str, Any], gemini_keys: List[str], pa2_url: str) 
                 logo_img_path=logo_img_path,
             )
             q_lbl = str(b2.get("quality") or "720p").upper()
-            log(f"Đang render FFmpeg B2/B3 v1.6 ({q_lbl} • Lanczos/CRF18) chuẩn 9:16 H.264/AAC...")
+            log(f"Đang render FFmpeg B2/B3 v1.7 ({q_lbl} • Lanczos/CRF18) chuẩn 9:16 H.264/AAC...")
             pr = subprocess.run(cmd, capture_output=True, text=True, timeout=360)
             if pr.returncode != 0 or not os.path.isfile(out_mp4) or os.path.getsize(out_mp4) < 20000:
                 raise RuntimeError(f"FFmpeg render lỗi: {(pr.stderr or '')[-240:]}")
@@ -1339,6 +1540,7 @@ def main() -> None:
     jobs = data.get("jobs") or []
     gemini_keys = data.get("gemini_keys") or []
     pa2_url = str(data.get("pa2_url") or "").strip().rstrip("/")
+    fb_cookies = str(data.get("fb_cookies") or os.environ.get("FB_COOKIES", "")).strip()
 
     if not jobs:
         log("ℹ️ Không có bài viết nào cần xử lý trong phiên này.")
@@ -1346,7 +1548,7 @@ def main() -> None:
 
     log(f"Nhận {len(jobs)} bài viết cần Edit & Đăng ngay.")
     for item in jobs:
-        process_one_job(item, gemini_keys, pa2_url)
+        process_one_job(item, gemini_keys, pa2_url, fb_cookies=fb_cookies)
 
 
 if __name__ == "__main__":
