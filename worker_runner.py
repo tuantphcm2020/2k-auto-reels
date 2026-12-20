@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-2K Auto Reels Cloud — GitHub Actions Runner v1.5
+2K Auto Reels Cloud — GitHub Actions Runner v1.6
 Nâng cấp v1.1:
 - Hỗ trợ Logo Ảnh PNG/WebP/JPG tách nền (giải mã trực tiếp từ Cloudflare KV) & Logo Chữ
 - Hỗ trợ chỉnh Độ mờ Logo (Opacity 10-100%), Kích thước Logo (Scale 8-38%) và Vị trí Bay xung quanh (bounce DVD)
@@ -12,6 +12,7 @@ Nâng cấp v1.1:
 - Tách độc lập hoàn toàn Chế độ Đổi giọng nói (Edge-TTS Nam/Nữ/Trẻ/Trầm, giữ nguyên nội dung) và Nút Hiện/Tắt phụ đề
 - Nâng cấp chất lượng v1.4: Hỗ trợ xuất 2K (1440x2560), mở trần tải yt-dlp lên 2560px, phóng nét Lanczos + Unsharp + chuẩn nén CRF 18 (-preset faster) cho 1080p & 2K
 - Nâng cấp phụ đề v1.5: Xuất trực tiếp file .ASS chuẩn độ phân giải (PlayResX/PlayResY khớp 720p/1080p/2K), tùy chỉnh kiểu (viền không nền / bóng mềm / nền mờ trong suốt / nền tối), màu chữ, cỡ chữ (12-36) và vị trí dọc (15%-92%)
+- Vá khẩn cấp chống đăng nhầm video lạ v1.6: Ưu tiên yt-dlp cô lập trước PA2 (chỉ dùng PA2 cho Douyin hoặc dự phòng có kiểm chứng), cấm bốc entries[0] từ feed/playlist, khóa đối chiếu Video ID chặt chẽ & chặn link sản phẩm Shopee nạp nhầm
 """
 
 import asyncio
@@ -153,56 +154,79 @@ def ffprobe_video(mp4_path: str) -> Dict[str, Any]:
 
 
 # =============================================================================
-# 1. TẢI VIDEO NGUỒN (PA2 + YT-DLP DỰ PHÒNG)
+# 1. TẢI VIDEO NGUỒN AN TOÀN v1.6 (CHỐNG TUYỆT ĐỐI TẢI NHẦM VIDEO LẠ / FEED)
 # =============================================================================
-def download_source_video(source_url: str, pa2_url: str, work_dir: str) -> Tuple[str, str]:
-    """Trả về (local_mp4_path, extracted_title)."""
-    out_mp4 = os.path.join(work_dir, "source.mp4")
-    title = ""
+def extract_expected_video_id(url: str) -> Tuple[str, str]:
+    """
+    Trích xuất (platform, expected_id) từ URL video gốc để đối chiếu sau khi tải.
+    Trả về ("", "") nếu là link rút gọn chưa giải mã (VD: /share/r/..., v.douyin.com/...).
+    """
+    u = str(url or "").strip()
+    low = u.lower()
 
-    if pa2_url and pa2_url.startswith("http"):
-        try:
-            log(f"Đang bóc tách nguồn qua PA2 ({pa2_url})...")
-            r = requests.post(f"{pa2_url}/api/extract", json={"url": source_url}, timeout=55)
-            d = r.json() if r.ok else {}
-            if d.get("ok") and (d.get("localPath") or d.get("videoUrl")):
-                title = str(d.get("title") or "").strip()
-                if d.get("localPath"):
-                    dl_url = pa2_url + d["localPath"]
-                else:
-                    qs = urllib.parse.urlencode({
-                        "u": d["videoUrl"],
-                        "ref": d.get("referer") or "",
-                        "ua": d.get("ua") or "",
-                    })
-                    dl_url = f"{pa2_url}/api/proxy?{qs}"
+    # Facebook Reels / Videos / Watch
+    if any(d in low for d in ("facebook.com", "fb.watch", "fb.com")):
+        for pat in (
+            r"/reel/(\d{6,})",
+            r"/videos/(?:[^/?#]+/)?(\d{6,})",
+            r"[?&]v=(\d{6,})",
+            r"/story\.php\?[^#]*story_fbid=(\d{6,})",
+        ):
+            m = re.search(pat, u, re.I)
+            if m:
+                return "facebook", m.group(1)
+        return "facebook", ""
 
-                log("Đang tải file MP4 từ PA2...")
-                with requests.get(dl_url, stream=True, timeout=90) as resp:
-                    if resp.ok:
-                        with open(out_mp4, "wb") as f:
-                            for chunk in resp.iter_content(chunk_size=131072):
-                                if chunk:
-                                    f.write(chunk)
-                if os.path.isfile(out_mp4) and os.path.getsize(out_mp4) > 20000:
-                    probe = ffprobe_video(out_mp4)
-                    if probe["ok"]:
-                        log(f"Tải qua PA2 thành công ({probe['width']}x{probe['height']}, {probe['duration']:.1f}s)")
-                        return out_mp4, title
-        except Exception as exc:
-            log(f"PA2 không lấy được ({str(exc)[:100]}), chuyển sang yt-dlp trực tiếp...")
+    # TikTok
+    if "tiktok.com" in low:
+        m = re.search(r"/(?:video|photo)/(\d{8,})", u, re.I)
+        return "tiktok", (m.group(1) if m else "")
 
-    log("Đang tải nguồn trực tiếp bằng yt-dlp...")
-    if os.path.isfile(out_mp4):
-        try:
-            os.remove(out_mp4)
-        except Exception:
-            pass
+    # Douyin
+    if "douyin.com" in low or "iesdouyin.com" in low:
+        m = re.search(r"/(?:video|note)/(\d{8,})|[?&]modal_id=(\d{8,})", u, re.I)
+        return "douyin", ((m.group(1) or m.group(2)) if m else "")
+
+    # YouTube Shorts / Watch
+    if "youtube.com" in low or "youtu.be" in low:
+        m = re.search(r"(?:/shorts/|youtu\.be/|[?&]v=)([A-Za-z0-9_-]{11})", u)
+        return "youtube", (m.group(1) if m else "")
+
+    # Instagram Reels / Post
+    if "instagram.com" in low:
+        m = re.search(r"/(?:reel|reels|p)/([A-Za-z0-9_-]{5,})", u)
+        return "instagram", (m.group(1) if m else "")
+
+    return "", ""
+
+
+def is_blocked_non_video_url(url: str) -> bool:
+    """Chặn link bán hàng Shopee/rút gọn aff bị dán nhầm sang cột link video nguồn."""
+    low = str(url or "").strip().lower()
+    if any(d in low for d in ("s.shopee.vn/", "shp.ee/", "mycollection.shop/", "atplink.com/", "kol.eco/")):
+        return True
+    if "shopee.vn/" in low and not any(k in low for k in ("/video", "sv.shopee", "universal-link")):
+        return True
+    return False
+
+
+def _clean_temp_downloads(work_dir: str, out_mp4: str) -> None:
+    for fn in os.listdir(work_dir):
+        if fn.startswith("ydl_src.") or fn == os.path.basename(out_mp4):
+            try:
+                os.remove(os.path.join(work_dir, fn))
+            except Exception:
+                pass
+
+
+def _download_via_ytdlp(source_url: str, expected_plat: str, expected_id: str, work_dir: str, out_mp4: str) -> Tuple[str, str]:
+    _clean_temp_downloads(work_dir, out_mp4)
     tmpl = os.path.join(work_dir, "ydl_src.%(ext)s")
     ydl_opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
+        "playlist_items": "1",
         "socket_timeout": 25,
         "retries": 2,
         "outtmpl": tmpl,
@@ -213,12 +237,40 @@ def download_source_video(source_url: str, pa2_url: str, work_dir: str) -> Tuple
             "bestvideo[height<=2560]+bestaudio/best[ext=mp4]/best"
         ),
     }
+
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(source_url, download=True)
-        if info and "entries" in info and info["entries"]:
-            info = info["entries"][0]
-        if info:
-            title = str(info.get("description") or info.get("title") or title or "").strip()
+        # Bước 1: Chỉ trích xuất metadata trước (download=False) để KIỂM CHỨNG ĐÚNG VIDEO rồi mới tải!
+        info = ydl.extract_info(source_url, download=False)
+        if not info:
+            raise RuntimeError("yt-dlp không đọc được thông tin video.")
+
+        # CHỐNG TẢI NHẦM FEED/PLAYLIST: Nếu trả về nhiều video đề xuất -> HỦY NGAY!
+        if info.get("_type") == "playlist" or ("entries" in info and info["entries"] is not None):
+            entries = [e for e in (info.get("entries") or []) if e]
+            if len(entries) != 1:
+                raise RuntimeError(
+                    f"Link nguồn trỏ về danh sách/feed ({len(entries)} video) thay vì 1 video đơn lẻ — đã chặn để tránh đăng nhầm!"
+                )
+            info = entries[0]
+
+        got_id = str(info.get("id") or "").strip()
+        got_webpage = str(info.get("webpage_url") or "")
+        # ĐỐI CHIẾU CHẶT CHẼ VIDEO ID GỐC!
+        if expected_id and got_id:
+            if expected_id not in got_id and got_id not in expected_id and expected_id not in got_webpage:
+                raise RuntimeError(
+                    f"CHẶN AN TOÀN: Video tải về có ID ({got_id}) KHÔNG KHỚP với ID gốc ({expected_id})!"
+                )
+
+        # Kiểm tra trang chủ/feed Facebook bị redirect khi link chết
+        if expected_plat == "facebook" and got_webpage:
+            low_wp = got_webpage.lower()
+            if any(bad in low_wp for bad in ("/login", "/checkpoint", "/reels/?", "facebook.com/?")):
+                raise RuntimeError("Link Facebook bị chuyển hướng về trang chủ/đăng nhập — đã chặn tránh lấy video lạ!")
+
+        log(f"[yt-dlp] Xác minh khớp video ID={got_id or 'N/A'} | Đang tải MP4...")
+        ydl.process_ie_result(info, download=True)
+        title = str(info.get("description") or info.get("title") or "").strip()
 
     for fn in os.listdir(work_dir):
         if fn.startswith("ydl_src.") and fn.endswith((".mp4", ".mkv", ".webm", ".mov")):
@@ -227,10 +279,108 @@ def download_source_video(source_url: str, pa2_url: str, work_dir: str) -> Tuple
                 shutil.move(cand, out_mp4)
                 probe = ffprobe_video(out_mp4)
                 if probe["ok"]:
-                    log(f"Tải bằng yt-dlp thành công ({probe['width']}x{probe['height']}, {probe['duration']:.1f}s)")
+                    log(f"[yt-dlp] Tải thành công ({probe['width']}x{probe['height']}, {probe['duration']:.1f}s)")
                     return out_mp4, title
 
-    raise RuntimeError("Không tải được video nguồn (link có thể riêng tư, đã xóa hoặc là bài ảnh).")
+    raise RuntimeError("yt-dlp tải xong nhưng không tạo được file MP4 hợp lệ.")
+
+
+def _download_via_pa2(source_url: str, pa2_url: str, expected_plat: str, expected_id: str, work_dir: str, out_mp4: str) -> Tuple[str, str]:
+    _clean_temp_downloads(work_dir, out_mp4)
+    log(f"[PA2] Đang bóc tách nguồn qua PA2 ({pa2_url})...")
+    r = requests.post(f"{pa2_url}/api/extract", json={"url": source_url}, timeout=55)
+    d = r.json() if r.ok else {}
+    if not (d.get("ok") and (d.get("localPath") or d.get("videoUrl"))):
+        raise RuntimeError(f"PA2 trả lỗi: {d.get('message') or d.get('error') or f'HTTP {r.status_code}'}")
+
+    # KIỂM CHỨNG CHỐNG NHẦM VIDEO TRÊN PA2:
+    # Nếu link có ID rõ ràng (VD: Facebook Reel ID), kiểm tra chéo các trường PA2 trả về nếu có ID khác biệt!
+    pa2_meta_blob = " ".join(str(d.get(k) or "") for k in ("id", "videoId", "canonicalUrl", "resolvedUrl", "sourceUrl", "url"))
+    if expected_id:
+        pa2_found_ids = re.findall(r"\b\d{10,22}\b", pa2_meta_blob)
+        if pa2_found_ids and expected_id not in pa2_found_ids:
+            raise RuntimeError(
+                f"CHẶN AN TOÀN PA2: Server PA2 trả về ID ({pa2_found_ids[0]}) KHÔNG KHỚP ID gốc ({expected_id})!"
+            )
+
+    title = str(d.get("title") or "").strip()
+    if d.get("localPath"):
+        dl_url = pa2_url + d["localPath"]
+    else:
+        qs = urllib.parse.urlencode({
+            "u": d["videoUrl"],
+            "ref": d.get("referer") or "",
+            "ua": d.get("ua") or "",
+        })
+        dl_url = f"{pa2_url}/api/proxy?{qs}"
+
+    log("[PA2] Đang tải file MP4 từ PA2...")
+    with requests.get(dl_url, stream=True, timeout=90) as resp:
+        if resp.ok:
+            with open(out_mp4, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=131072):
+                    if chunk:
+                        f.write(chunk)
+    if os.path.isfile(out_mp4) and os.path.getsize(out_mp4) > 20000:
+        probe = ffprobe_video(out_mp4)
+        if probe["ok"]:
+            log(f"[PA2] Tải thành công ({probe['width']}x{probe['height']}, {probe['duration']:.1f}s)")
+            return out_mp4, title
+
+    raise RuntimeError("PA2 không trả được file MP4 hợp lệ.")
+
+
+def download_source_video(source_url: str, pa2_url: str, work_dir: str) -> Tuple[str, str]:
+    """
+    Trả về (local_mp4_path, extracted_title).
+    Thứ tự an toàn v1.6:
+    - Chặn link bán hàng Shopee bị nạp nhầm làm link video.
+    - Với Facebook / TikTok / YouTube / Instagram: BẮT BUỘC ưu tiên yt-dlp cô lập 100% trước (có đối chiếu Video ID)
+      để tránh PA2 Render dùng chung trả nhầm video gợi ý hoặc lẫn file cache!
+    - Chỉ ưu tiên PA2 cho Douyin (vì yt-dlp thường bị Douyin chặn cookie), và vẫn cho phép tắt hẳn PA2 nếu cấu hình ghi 'off'.
+    """
+    src = str(source_url or "").strip()
+    log(f"Link video nguồn: {src}")
+    if is_blocked_non_video_url(src):
+        raise RuntimeError("Link nguồn là link bán hàng Shopee (không phải link video) — đã chặn!")
+
+    out_mp4 = os.path.join(work_dir, "source.mp4")
+    expected_plat, expected_id = extract_expected_video_id(src)
+    log(f"Nhận diện nền tảng={expected_plat or 'khác'} | Expected Video ID={expected_id or '(rút gọn)'}")
+
+    pa2_enabled = bool(pa2_url and pa2_url.startswith("http") and pa2_url.lower() not in ("off", "none", "disabled"))
+    prefer_pa2_first = pa2_enabled and expected_plat == "douyin"
+
+    errs: List[str] = []
+    if prefer_pa2_first:
+        try:
+            return _download_via_pa2(src, pa2_url, expected_plat, expected_id, work_dir, out_mp4)
+        except Exception as exc:
+            errs.append(f"PA2: {str(exc)[:110]}")
+            log(f"PA2 Douyin lỗi ({str(exc)[:100]}), thử yt-dlp...")
+        try:
+            return _download_via_ytdlp(src, expected_plat, expected_id, work_dir, out_mp4)
+        except Exception as exc:
+            errs.append(f"yt-dlp: {str(exc)[:110]}")
+    else:
+        try:
+            return _download_via_ytdlp(src, expected_plat, expected_id, work_dir, out_mp4)
+        except Exception as exc:
+            err_s = str(exc)
+            errs.append(f"yt-dlp: {err_s[:120]}")
+            # Nếu bị CHẶN AN TOÀN do sai ID hoặc link trỏ về feed -> DỪNG NGAY, không gọi PA2 tránh đăng video lạ!
+            if "CHẶN AN TOÀN" in err_s or "danh sách/feed" in err_s or "trang chủ/đăng nhập" in err_s:
+                raise RuntimeError(err_s)
+            log(f"yt-dlp không tải được ({err_s[:100]}), kiểm tra dự phòng PA2...")
+
+        # Với link Facebook có thể bị PA2 cào nhầm Reels gợi ý trong HTML, chỉ fallback PA2 nếu KHÔNG phải lỗi link chết/riêng tư
+        if pa2_enabled:
+            try:
+                return _download_via_pa2(src, pa2_url, expected_plat, expected_id, work_dir, out_mp4)
+            except Exception as exc:
+                errs.append(f"PA2: {str(exc)[:110]}")
+
+    raise RuntimeError("Không tải được video nguồn an toàn (" + " | ".join(errs) + ").")
 
 
 # =============================================================================
@@ -1145,7 +1295,7 @@ def process_one_job(item: Dict[str, Any], gemini_keys: List[str], pa2_url: str) 
                 logo_img_path=logo_img_path,
             )
             q_lbl = str(b2.get("quality") or "720p").upper()
-            log(f"Đang render FFmpeg B2/B3 v1.5 ({q_lbl} • Lanczos/CRF18) chuẩn 9:16 H.264/AAC...")
+            log(f"Đang render FFmpeg B2/B3 v1.6 ({q_lbl} • Lanczos/CRF18) chuẩn 9:16 H.264/AAC...")
             pr = subprocess.run(cmd, capture_output=True, text=True, timeout=360)
             if pr.returncode != 0 or not os.path.isfile(out_mp4) or os.path.getsize(out_mp4) < 20000:
                 raise RuntimeError(f"FFmpeg render lỗi: {(pr.stderr or '')[-240:]}")
