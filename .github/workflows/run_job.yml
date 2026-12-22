@@ -40,7 +40,7 @@ jobs:
       - name: Install Python dependencies
         run: |
           pip install --quiet --upgrade pip
-          pip install --quiet -r requirements.txt
+          pip install --upgrade -r requirements.txt
 
       - name: Run 2K Auto Reels Edit & Publish
         env:
