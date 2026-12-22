@@ -26,9 +26,16 @@ jobs:
           cache: "pip"
 
       - name: Install FFmpeg & Vietnamese Fonts
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg fonts-noto-core fonts-dejavu-core
+     run: |
+       PKGS=""
+       command -v ffmpeg >/dev/null 2>&1 || PKGS="$PKGS ffmpeg"
+       [ -f /usr/share/fonts/truetype/noto/NotoSans-Bold.ttf ] || PKGS="$PKGS fonts-noto-core"
+       [ -f /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf ] || PKGS="$PKGS fonts-dejavu-core"
+       if [ -n "$PKGS" ]; then
+         timeout 60 sudo apt-get -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o Acquire::Retries=1 update -qq || true
+         timeout 90 sudo apt-get -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o Acquire::Retries=1 install -y -qq --no-install-recommends $PKGS || true
+       fi
+       ffmpeg -version | head -n 1
 
       - name: Install Python dependencies
         run: |
