@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-2K Auto Reels Cloud — GitHub Actions Runner v1.9
+2K Auto Reels Cloud — GitHub Actions Runner v2.0
 Nâng cấp v1.1:
 - Hỗ trợ Logo Ảnh PNG/WebP/JPG tách nền (giải mã trực tiếp từ Cloudflare KV) & Logo Chữ
 - Hỗ trợ chỉnh Độ mờ Logo (Opacity 10-100%), Kích thước Logo (Scale 8-38%) và Vị trí Bay xung quanh (bounce DVD)
@@ -23,6 +23,10 @@ Nâng cấp v1.1:
   + Nén đoạn video sang MP4 480p (2-3 fps, bỏ tiếng, CRF 32, kích thước chẵn tuyệt đối) để Gemini xem trọn vẹn chuyển động & chữ trên hình
   + Cơ chế 3 tầng tự dự phòng: Gửi inline MP4 (<=12MB) -> Tự chuyển Gemini Files API (chờ ACTIVE + tự xóa file sau khi xong) -> Dự phòng cắt 4-10 ảnh JPEG
   + Tự khử chồng lấn mốc thời gian giữa các câu phụ đề để chữ hiển thị và giọng đọc mượt mà hơn
+- Nâng cấp v2.0 (Chống chết hàng loạt khi Cookie Facebook phụ bị khóa/Checkpoint):
+  + Tự động chạy không Cookie trước cho video công khai (bảo vệ nick phụ ít bị quét khóa & vẫn đăng bình thường khi nick phụ die)
+  + Chỉ gọi Cookie nick phụ khi Facebook chặn IP/đòi đăng nhập, sau đó tự dự phòng thêm cổng không Cookie cuối cùng
+  + Tự nhận diện chính xác khi Cookie nick phụ bị redirect sang /checkpoint hoặc /login để cảnh báo đúng lỗi về Telegram
 """
 
 import asyncio
@@ -359,7 +363,8 @@ def _download_via_ytdlp(
             if any(bad in low_wp for bad in ("/login", "/checkpoint", "/reels/?", "facebook.com/?")):
                 raise RuntimeError("Link Facebook bị chuyển hướng về trang chủ/đăng nhập — đã chặn tránh lấy video lạ!")
 
-        log(f"[yt-dlp] Xác minh khớp video ID={got_id or 'N/A'} | Đang tải MP4...")
+        mode_lbl = "có Cookie" if ydl_opts.get("cookiefile") else "không Cookie"
+        log(f"[yt-dlp • {mode_lbl}] Xác minh khớp video ID={got_id or 'N/A'} | Đang tải MP4...")
         ydl.process_ie_result(info, download=True)
         title = str(info.get("description") or info.get("title") or "").strip()
 
@@ -408,7 +413,7 @@ def _extract_id_scoped_fb_stream_url(html_text: str, expected_id: str) -> str:
     return ""
 
 
-def _download_fb_strict_html(expected_id: str, cookie_dict: Dict[str, str], work_dir: str, out_mp4: str) -> Tuple[str, str]:
+def _download_fb_strict_html(expected_id: str, cookie_dict: Optional[Dict[str, str]], work_dir: str, out_mp4: str) -> Tuple[str, str]:
     """Dự phòng bóc trực tiếp HTML Facebook CÓ KHÓA CHẶT ĐÚNG ID (không bao giờ lấy video gợi ý)."""
     if not expected_id:
         raise RuntimeError("Không có Video ID rõ ràng để bóc HTML an toàn.")
@@ -424,15 +429,25 @@ def _download_fb_strict_html(expected_id: str, cookie_dict: Dict[str, str], work
         f"https://www.facebook.com/reel/{expected_id}/",
         f"https://www.facebook.com/plugins/video.php?href={urllib.parse.quote(f'https://www.facebook.com/reel/{expected_id}/', safe='')}",
     ]
+    use_ck = bool(cookie_dict)
+    mode_lbl = "có Cookie" if use_ck else "không Cookie"
+    saw_checkpoint = False
     for page_u in urls_to_try:
         try:
-            r = requests.get(page_u, headers=headers, cookies=cookie_dict or None, timeout=25, allow_redirects=True)
+            r = requests.get(page_u, headers=headers, cookies=(cookie_dict if use_ck else None), timeout=25, allow_redirects=True)
+            final_u = str(getattr(r, "url", "") or "").lower()
+            if use_ck and any(bad in final_u for bad in ("/checkpoint", "/login", "login_attempt")):
+                saw_checkpoint = True
+                continue
             if not r.ok or not r.text:
+                continue
+            if use_ck and ("/checkpoint/" in r.text[:4000].lower() or "checkpoint_interstitial" in r.text[:8000].lower()):
+                saw_checkpoint = True
                 continue
             stream_u = _extract_id_scoped_fb_stream_url(r.text, expected_id)
             if not stream_u:
                 continue
-            log(f"[FB-Strict] Khớp luồng MP4 của đúng ID={expected_id}, đang tải...")
+            log(f"[FB-Strict • {mode_lbl}] Khớp luồng MP4 của đúng ID={expected_id}, đang tải...")
             _clean_temp_downloads(work_dir, out_mp4)
             with requests.get(stream_u, headers={"User-Agent": CHROME_UA, "Referer": "https://www.facebook.com/"}, stream=True, timeout=90) as resp:
                 if resp.ok:
@@ -447,11 +462,13 @@ def _download_fb_strict_html(expected_id: str, cookie_dict: Dict[str, str], work
                     title = (tm.group(1) if tm else "").strip()
                     if title.lower() in ("facebook", "video", "reels"):
                         title = ""
-                    log(f"[FB-Strict] Tải thành công đúng ID={expected_id} ({probe['width']}x{probe['height']}, {probe['duration']:.1f}s)")
+                    log(f"[FB-Strict • {mode_lbl}] Tải thành công đúng ID={expected_id} ({probe['width']}x{probe['height']}, {probe['duration']:.1f}s)")
                     return out_mp4, title
         except Exception:
             continue
-    raise RuntimeError("FB-Strict không tìm thấy luồng MP4 khớp chính xác ID gốc.")
+    if saw_checkpoint:
+        raise RuntimeError("CHECKPOINT_COOKIE: Cookie nick Facebook phụ đang bị chuyển hướng sang Checkpoint/Đăng nhập!")
+    raise RuntimeError(f"FB-Strict ({mode_lbl}) không tìm thấy luồng MP4 khớp chính xác ID gốc.")
 
 
 def _download_via_pa2(source_url: str, pa2_url: str, expected_plat: str, expected_id: str, work_dir: str, out_mp4: str) -> Tuple[str, str]:
@@ -524,61 +541,113 @@ def download_source_video(source_url: str, pa2_url: str, work_dir: str, fb_cooki
         fb_cookie_file, fb_cookie_dict = prepare_fb_cookie_file(fb_cookies_raw, work_dir)
         log(f"Cookie Facebook phụ: {'ĐÃ NẠP (' + str(len(fb_cookie_dict)) + ' trường)' if fb_cookie_file else 'không hợp lệ'}")
 
-    # NHÁNH RIÊNG CHO FACEBOOK — CẤM GỌI PA2 100%!
+    # NHÁNH RIÊNG CHO FACEBOOK v2.0 — CẤM GỌI PA2 100% + TỰ DỰ PHÒNG KHÔNG COOKIE!
     if expected_plat == "facebook":
         # Nếu là link rút gọn (/share/r/..., /share/v/..., fb.watch/...) chưa thấy Video ID -> giải mã redirect lấy ID thật!
         if not expected_id:
-            try:
-                rr = requests.get(
-                    src,
-                    headers={"User-Agent": CHROME_UA, "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8"},
-                    cookies=fb_cookie_dict or None,
-                    timeout=15,
-                    allow_redirects=True,
-                )
-                resolved_u = str(rr.url or "").strip()
-                if resolved_u and resolved_u != src:
-                    _, res_id = extract_expected_video_id(resolved_u)
-                    if res_id:
-                        expected_id = res_id
-                        log(f"[FB Redirect] Giải mã link rút gọn thành công -> ID={expected_id}")
-                        src = f"https://www.facebook.com/reel/{expected_id}/"
-            except Exception:
-                pass
+            for ck_try in (None, fb_cookie_dict if fb_cookie_dict else None):
+                try:
+                    rr = requests.get(
+                        src,
+                        headers={"User-Agent": CHROME_UA, "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8"},
+                        cookies=ck_try,
+                        timeout=15,
+                        allow_redirects=True,
+                    )
+                    resolved_u = str(rr.url or "").strip()
+                    if resolved_u and resolved_u != src:
+                        _, res_id = extract_expected_video_id(resolved_u)
+                        if res_id:
+                            expected_id = res_id
+                            log(f"[FB Redirect] Giải mã link rút gọn thành công -> ID={expected_id}")
+                            src = f"https://www.facebook.com/reel/{expected_id}/"
+                            break
+                except Exception:
+                    pass
+                if not fb_cookie_dict:
+                    break
 
-        fb_candidates = [src]
-        if expected_id:
-            watch_u = f"https://www.facebook.com/watch/?v={expected_id}"
-            embed_u = f"https://www.facebook.com/plugins/video.php?href={urllib.parse.quote(f'https://www.facebook.com/reel/{expected_id}/', safe='')}"
-            if watch_u not in fb_candidates:
-                fb_candidates.append(watch_u)
-            fb_candidates.append(embed_u)
+        watch_u = f"https://www.facebook.com/watch/?v={expected_id}" if expected_id else ""
+        embed_u = (
+            f"https://www.facebook.com/plugins/video.php?href={urllib.parse.quote(f'https://www.facebook.com/reel/{expected_id}/', safe='')}"
+            if expected_id
+            else ""
+        )
 
         fb_errs: List[str] = []
-        for idx, cand_u in enumerate(fb_candidates, 1):
+        cookie_checkpoint_hit = False
+
+        # TẦNG 1: Thử tải KHÔNG COOKIE trước (URL gốc + Embed công khai)
+        # -> Bảo vệ nick Facebook phụ đỡ bị Facebook quét khóa & vẫn đăng bình thường ngay cả khi Cookie phụ bị khóa!
+        no_ck_fast = [src]
+        if embed_u and embed_u not in no_ck_fast:
+            no_ck_fast.append(embed_u)
+        for idx, cand_u in enumerate(no_ck_fast, 1):
             try:
-                log(f"[FB Cổng {idx}/{len(fb_candidates)}] Thử yt-dlp: {cand_u[:85]}")
-                return _download_via_ytdlp(cand_u, "facebook", expected_id, work_dir, out_mp4, cookie_file=fb_cookie_file)
+                log(f"[FB Không-Cookie {idx}/{len(no_ck_fast)}] Thử yt-dlp: {cand_u[:85]}")
+                return _download_via_ytdlp(cand_u, "facebook", expected_id, work_dir, out_mp4, cookie_file="")
             except Exception as exc:
                 msg = str(exc)
-                fb_errs.append(f"C{idx}:{msg[:95]}")
+                fb_errs.append(f"NoCK{idx}:{msg[:90]}")
+                if "CHẶN AN TOÀN" in msg:
+                    raise RuntimeError(msg)
+
+        # TẦNG 2: Nếu không Cookie bị Facebook chặn IP / đòi đăng nhập và có Cookie nick phụ -> chạy đủ 3 cổng + Strict CÓ Cookie
+        if fb_cookie_file:
+            ck_candidates = [src]
+            if watch_u and watch_u not in ck_candidates:
+                ck_candidates.append(watch_u)
+            if embed_u and embed_u not in ck_candidates:
+                ck_candidates.append(embed_u)
+
+            for idx, cand_u in enumerate(ck_candidates, 1):
+                try:
+                    log(f"[FB Có-Cookie {idx}/{len(ck_candidates)}] Thử yt-dlp: {cand_u[:85]}")
+                    return _download_via_ytdlp(cand_u, "facebook", expected_id, work_dir, out_mp4, cookie_file=fb_cookie_file)
+                except Exception as exc:
+                    msg = str(exc)
+                    fb_errs.append(f"CK{idx}:{msg[:90]}")
+                    if "CHẶN AN TOÀN" in msg:
+                        raise RuntimeError(msg)
+                    if any(k in msg.lower() for k in ("checkpoint", "trang chủ/đăng nhập", "login required", "must log in")):
+                        cookie_checkpoint_hit = True
+                        log("[FB Có-Cookie] Phát hiện Cookie phụ có dấu hiệu bị khóa/Checkpoint -> chuyển nhanh sang dự phòng không Cookie!")
+                        break
+
+            if expected_id and not cookie_checkpoint_hit:
+                try:
+                    return _download_fb_strict_html(expected_id, fb_cookie_dict, work_dir, out_mp4)
+                except Exception as exc:
+                    msg = str(exc)
+                    fb_errs.append(f"StrictCK:{msg[:90]}")
+                    if "CHECKPOINT_COOKIE" in msg:
+                        cookie_checkpoint_hit = True
+
+        # TẦNG 3: Dự phòng cuối KHÔNG COOKIE (watch/?v=ID + FB-Strict không Cookie)
+        if watch_u and watch_u not in no_ck_fast:
+            try:
+                log(f"[FB Dự phòng Không-Cookie] Thử yt-dlp: {watch_u[:85]}")
+                return _download_via_ytdlp(watch_u, "facebook", expected_id, work_dir, out_mp4, cookie_file="")
+            except Exception as exc:
+                msg = str(exc)
+                fb_errs.append(f"NoCKWatch:{msg[:90]}")
                 if "CHẶN AN TOÀN" in msg:
                     raise RuntimeError(msg)
 
         if expected_id:
             try:
-                return _download_fb_strict_html(expected_id, fb_cookie_dict, work_dir, out_mp4)
+                return _download_fb_strict_html(expected_id, None, work_dir, out_mp4)
             except Exception as exc:
-                fb_errs.append(f"Strict:{str(exc)[:90]}")
+                fb_errs.append(f"StrictNoCK:{str(exc)[:90]}")
 
         first_err = fb_errs[0] if fb_errs else "No video found"
         err_low = " ".join(fb_errs).lower()
         if not fb_cookie_file:
-            ck_hint = "Facebook đang chặn IP máy chủ GitHub / yêu cầu đăng nhập — hãy dán Cookie nick Facebook phụ vào tab ⚙️ Cấu hình."
-        elif any(k in err_low for k in ("checkpoint", "must log in", "login required", "registered users")):
-            ck_hint = "Nick Facebook phụ đang bị yêu cầu đăng nhập/checkpoint hoặc bài viết hạn chế độ tuổi/quyền xem."
+            ck_hint = "Facebook đang chặn IP máy chủ GitHub / yêu cầu đăng nhập cho Reel này — hãy dán Cookie nick Facebook phụ vào tab ⚙️ Cấu hình."
+        elif cookie_checkpoint_hit or any(k in err_low for k in ("checkpoint", "must log in", "login required", "registered users")):
+            ck_hint = "⚠️ Cookie nick Facebook phụ đang bị khóa/Checkpoint (và chế độ dự phòng không Cookie cũng bị FB chặn cho bài này) — hãy thay Cookie nick phụ mới!"
         else:
-            ck_hint = "Link video gốc này không tải được (có thể bài đã bị xóa, đặt Riêng tư/Nhóm kín, hoặc là bài ảnh — nếu Fanpage khác vẫn đăng bình thường thì Cookie phụ KHÔNG hết hạn)."
+            ck_hint = "Link video gốc không tải được cả ở chế độ Không Cookie lẫn Có Cookie (bài có thể đã xóa, riêng tư/nhóm kín hoặc nick phụ bị khóa)."
         raise RuntimeError(f"{ck_hint} ({first_err})")
 
     pa2_enabled = bool(pa2_url and pa2_url.startswith("http") and pa2_url.lower() not in ("off", "none", "disabled"))
@@ -1968,7 +2037,7 @@ def process_one_job(item: Dict[str, Any], gemini_keys: List[str], pa2_url: str, 
                 logo_img_path=logo_img_path,
             )
             q_lbl = str(b2.get("quality") or "720p").upper()
-            log(f"Đang render FFmpeg B2/B3 v1.9 ({q_lbl} • Lanczos/CRF18) chuẩn 9:16 H.264/AAC...")
+            log(f"Đang render FFmpeg B2/B3 v2.0 ({q_lbl} • Lanczos/CRF18) chuẩn 9:16 H.264/AAC...")
             pr = subprocess.run(cmd, capture_output=True, text=True, timeout=360)
             if pr.returncode != 0 or not os.path.isfile(out_mp4) or os.path.getsize(out_mp4) < 20000:
                 raise RuntimeError(f"FFmpeg render lỗi: {(pr.stderr or '')[-240:]}")
