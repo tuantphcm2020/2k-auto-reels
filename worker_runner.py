@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-2K Auto Reels Cloud — GitHub Actions Runner v2.0
+2K Auto Reels Cloud — GitHub Actions Runner v2.2
 Nâng cấp v1.1:
 - Hỗ trợ Logo Ảnh PNG/WebP/JPG tách nền (giải mã trực tiếp từ Cloudflare KV) & Logo Chữ
 - Hỗ trợ chỉnh Độ mờ Logo (Opacity 10-100%), Kích thước Logo (Scale 8-38%) và Vị trí Bay xung quanh (bounce DVD)
@@ -27,6 +27,14 @@ Nâng cấp v1.1:
   + Tự động chạy không Cookie trước cho video công khai (bảo vệ nick phụ ít bị quét khóa & vẫn đăng bình thường khi nick phụ die)
   + Chỉ gọi Cookie nick phụ khi Facebook chặn IP/đòi đăng nhập, sau đó tự dự phòng thêm cổng không Cookie cuối cùng
   + Tự nhận diện chính xác khi Cookie nick phụ bị redirect sang /checkpoint hoặc /login để cảnh báo đúng lỗi về Telegram
+- Nâng cấp v2.1 (Chống treo Edge-TTS 45 giây/câu trên IP GitHub Actions):
+  + Gắn bộ giới hạn timeout cứng 10 giây + Ngắt mạch tức thì (Circuit Breaker): nếu câu 1 bị Microsoft Edge-TTS chặn IP/đóng kết nối sẽ bỏ qua hẳn Edge-TTS từ câu 2 trở đi (giảm từ 5-7 phút xuống 2-4 giây)
+  + Tự điều chỉnh cao độ & tốc độ bằng FFmpeg cho giọng dự phòng gTTS để vẫn phân biệt rõ 4 kiểu giọng (Nữ / Nữ trẻ / Nam / Nam trầm)
+- Nâng cấp v2.2 (Hệ thống giọng tiếng Việt tự nhiên 4 tầng — KHÔNG bị chặn IP GitHub Actions):
+  + Tầng 1: Gemini Native TTS (gemini-2.5-flash-preview-tts) dùng ngay dàn Gemini API Key sẵn có — giọng review cực tự nhiên, đủ 4 tông Nam/Nữ/Trẻ/Trầm, xoay vòng key + tự ngắt khi hết quota
+  + Tầng 2: Piper Neural TTS Offline (vi_VN-vais1000-medium) chạy trực tiếp trên CPU GitHub Actions — 0đ, không giới hạn lượt, không bao giờ bị chặn IP
+  + Tầng 3: Edge-TTS dự phòng (ngắt mạch cứng 8 giây)
+  + Tầng 4: gTTS dự phòng an toàn cuối cùng (có tinh chỉnh 4 tông giọng bằng FFmpeg)
 """
 
 import asyncio
@@ -41,6 +49,7 @@ import sys
 import tempfile
 import time
 import urllib.parse
+import wave
 import zlib
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -1194,6 +1203,40 @@ VOICE_PROFILES: Dict[str, Tuple[str, str, str]] = {
     "vi_male_deep": ("vi-VN-NamMinhNeural", "+3%", "-6Hz"),
 }
 
+# Ánh xạ 4 kiểu giọng gốc tự nhiên trên Gemini 2.5 Flash Native TTS
+GEMINI_TTS_MODELS: List[str] = ["gemini-2.5-flash-preview-tts"]
+GEMINI_TTS_VOICES: Dict[str, str] = {
+    "vi_female": "Kore",          # Nữ rõ ràng, tự nhiên
+    "vi_female_bright": "Leda",   # Nữ trẻ trung, sáng giọng
+    "vi_male": "Puck",            # Nam tự nhiên, sôi nổi
+    "vi_male_deep": "Charon",     # Nam trầm ấm
+}
+
+# Mô hình Piper Neural TTS tiếng Việt chạy Offline 100% trên CPU GitHub Actions
+PIPER_VI_MODEL_NAME = "vi_VN-vais1000-medium"
+PIPER_VI_BASE_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/main/vi/vi_VN/vais1000/medium"
+
+# Hồ sơ tinh chỉnh cao độ (pitch_factor) và tốc độ nền (base_speed) cho Piper (giọng nữ gốc) & gTTS
+PIPER_VOICE_SHAPING: Dict[str, Tuple[float, float]] = {
+    "vi_female": (1.00, 1.06),
+    "vi_female_bright": (1.06, 1.08),
+    "vi_male": (0.83, 1.05),
+    "vi_male_deep": (0.76, 1.03),
+}
+
+GTTS_VOICE_SHAPING: Dict[str, Tuple[float, float]] = {
+    "vi_female": (1.00, 1.08),
+    "vi_female_bright": (1.07, 1.10),
+    "vi_male": (0.81, 1.06),
+    "vi_male_deep": (0.74, 1.04),
+}
+
+_GEMINI_TTS_EXHAUSTED_KEYS: set = set()
+_GEMINI_TTS_RR_IDX = 0
+_PIPER_CIRCUIT_OPEN = False
+_PIPER_MODEL_CACHE: Optional[str] = None
+_EDGE_TTS_CIRCUIT_OPEN = False
+
 
 def _probe_audio_duration(audio_path: str) -> float:
     try:
@@ -1206,28 +1249,247 @@ def _probe_audio_duration(audio_path: str) -> float:
         return 0.0
 
 
-def _synthesize_tts_clip(text: str, voice_mode: str, out_mp3: str) -> bool:
-    """Ưu tiên tạo giọng Neural tự nhiên bằng Edge-TTS (Nam/Nữ/Trẻ/Trầm); dự phòng gTTS nếu mất kết nối Edge."""
-    voice_name, rate_str, pitch_str = VOICE_PROFILES.get(voice_mode, VOICE_PROFILES["vi_female"])
+def _synthesize_gemini_tts_clip(text: str, voice_mode: str, out_base: str, keys: List[str]) -> Tuple[bool, str]:
+    """
+    Tầng 1: Gọi Gemini 2.5 Flash Native TTS bằng dàn Gemini API Key sẵn có.
+    - Chạy qua HTTPS API chính chủ Google -> 100% không bị chặn IP GitHub Actions.
+    - Xoay vòng đều các Key để tối ưu hạn mức miễn phí; Key nào chạm 429/403 sẽ được bỏ qua ngay ở câu sau.
+    """
+    global _GEMINI_TTS_RR_IDX
+    if not keys:
+        return False, ""
+
+    available = [k for k in keys if k and k not in _GEMINI_TTS_EXHAUSTED_KEYS]
+    if not available:
+        return False, ""
+
+    voice_name = GEMINI_TTS_VOICES.get(voice_mode, "Kore")
+    clean_text = str(text or "").strip()
+    if not clean_text:
+        return False, ""
+    if clean_text[-1] not in ".!?…":
+        clean_text += "."
+
+    payload = {
+        "contents": [{"parts": [{"text": clean_text}]}],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {
+                "voiceConfig": {
+                    "prebuiltVoiceConfig": {
+                        "voiceName": voice_name,
+                    }
+                }
+            },
+        },
+    }
+
+    start_i = _GEMINI_TTS_RR_IDX % len(available)
+    _GEMINI_TTS_RR_IDX += 1
+    ordered_keys = available[start_i:] + available[:start_i]
+
+    for key in ordered_keys:
+        for model in GEMINI_TTS_MODELS:
+            try:
+                r = requests.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={urllib.parse.quote(key)}",
+                    json=payload,
+                    timeout=22,
+                )
+                if r.status_code in (401, 403, 429):
+                    _GEMINI_TTS_EXHAUSTED_KEYS.add(key)
+                    log(f"[TTS • Gemini] Key ...{key[-6:]} tạm hết lượt/từ chối (HTTP {r.status_code}) -> chuyển key/tầng tiếp.")
+                    break
+                if not r.ok:
+                    continue
+
+                rj = r.json() if r.content else {}
+                parts = (((rj.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
+                inline = None
+                for p in parts:
+                    if isinstance(p, dict) and (p.get("inlineData") or p.get("inline_data")):
+                        inline = p.get("inlineData") or p.get("inline_data")
+                        break
+                if not inline or not inline.get("data"):
+                    continue
+
+                raw_bytes = base64.b64decode(inline["data"])
+                if len(raw_bytes) < 800:
+                    continue
+
+                mime = str(inline.get("mimeType") or inline.get("mime_type") or "audio/L16;codec=pcm;rate=24000").lower()
+                if "pcm" in mime or "l16" in mime:
+                    m_rate = re.search(r"rate=(\d+)", mime)
+                    sample_rate = int(m_rate.group(1)) if m_rate else 24000
+                    out_wav = out_base + ".wav"
+                    with wave.open(out_wav, "wb") as wf:
+                        wf.setnchannels(1)
+                        wf.setsampwidth(2)
+                        wf.setframerate(sample_rate)
+                        wf.writeframes(raw_bytes)
+                    if os.path.isfile(out_wav) and os.path.getsize(out_wav) > 1000:
+                        return True, out_wav
+                else:
+                    ext = ".mp3" if ("mpeg" in mime or "mp3" in mime) else ".wav"
+                    out_p = out_base + ext
+                    with open(out_p, "wb") as f:
+                        f.write(raw_bytes)
+                    if os.path.isfile(out_p) and os.path.getsize(out_p) > 800:
+                        return True, out_p
+            except Exception as exc:
+                log(f"[TTS • Gemini] Lỗi tạm ({str(exc)[:65]}), thử key/tầng tiếp...")
+                continue
+
+    return False, ""
+
+
+def _ensure_piper_vi_model() -> str:
+    """Tải 1 lần mô hình giọng Neural tiếng Việt vi_VN-vais1000-medium (~60MB) cho Piper chạy Offline."""
+    global _PIPER_MODEL_CACHE, _PIPER_CIRCUIT_OPEN
+    if _PIPER_CIRCUIT_OPEN:
+        return ""
+    if _PIPER_MODEL_CACHE and os.path.isfile(_PIPER_MODEL_CACHE):
+        return _PIPER_MODEL_CACHE
+
+    cache_dir = os.path.join(os.path.expanduser("~"), ".cache", "2k_piper_voices")
+    os.makedirs(cache_dir, exist_ok=True)
+    onnx_p = os.path.join(cache_dir, f"{PIPER_VI_MODEL_NAME}.onnx")
+    cfg_p = onnx_p + ".json"
+
+    if os.path.isfile(onnx_p) and os.path.getsize(onnx_p) > 5_000_000 and os.path.isfile(cfg_p) and os.path.getsize(cfg_p) > 100:
+        _PIPER_MODEL_CACHE = onnx_p
+        return onnx_p
+
     try:
-        import edge_tts
+        log(f"[TTS • Piper Offline] Đang tải mô hình giọng Việt Neural ({PIPER_VI_MODEL_NAME})...")
+        for url, dst, min_sz in (
+            (f"{PIPER_VI_BASE_URL}/{PIPER_VI_MODEL_NAME}.onnx.json", cfg_p, 100),
+            (f"{PIPER_VI_BASE_URL}/{PIPER_VI_MODEL_NAME}.onnx", onnx_p, 5_000_000),
+        ):
+            tmp_dst = dst + ".tmp"
+            with requests.get(url, headers={"User-Agent": CHROME_UA}, stream=True, timeout=60) as r:
+                if not r.ok:
+                    raise RuntimeError(f"HTTP {r.status_code} khi tải {os.path.basename(dst)}")
+                with open(tmp_dst, "wb") as f:
+                    for chunk in r.iter_content(chunk_size=131072):
+                        if chunk:
+                            f.write(chunk)
+            if not os.path.isfile(tmp_dst) or os.path.getsize(tmp_dst) < min_sz:
+                raise RuntimeError(f"File {os.path.basename(dst)} tải về không đủ dung lượng")
+            shutil.move(tmp_dst, dst)
 
-        async def _gen() -> None:
-            comm = edge_tts.Communicate(text=text, voice=voice_name, rate=rate_str, pitch=pitch_str)
-            await comm.save(out_mp3)
-
-        asyncio.run(_gen())
-        if os.path.isfile(out_mp3) and os.path.getsize(out_mp3) > 400:
-            return True
+        _PIPER_MODEL_CACHE = onnx_p
+        log(f"[TTS • Piper Offline] Đã sẵn sàng mô hình giọng Việt Neural ({os.path.getsize(onnx_p)/1048576:.1f} MB)!")
+        return onnx_p
     except Exception as exc:
-        log(f"Edge-TTS warn ({str(exc)[:60]}), dùng dự phòng gTTS...")
+        _PIPER_CIRCUIT_OPEN = True
+        log(f"[TTS • Piper Offline] Không tải được model ({str(exc)[:80]}) -> chuyển tầng dự phòng.")
+        return ""
 
+
+def _synthesize_piper_tts_clip(text: str, out_base: str) -> Tuple[bool, str]:
+    """
+    Tầng 2: Chạy Piper Neural TTS Offline trực tiếp trên CPU GitHub Actions.
+    - 0đ, không giới hạn số lượng, KHÔNG BAO GIỜ bị chặn IP.
+    """
+    global _PIPER_CIRCUIT_OPEN
+    if _PIPER_CIRCUIT_OPEN:
+        return False, ""
+
+    piper_bin = shutil.which("piper")
+    if not piper_bin:
+        try:
+            import importlib.util as _iu
+            if _iu.find_spec("piper") is None:
+                _PIPER_CIRCUIT_OPEN = True
+                return False, ""
+        except Exception:
+            _PIPER_CIRCUIT_OPEN = True
+            return False, ""
+
+    model_path = _ensure_piper_vi_model()
+    if not model_path:
+        return False, ""
+
+    out_wav = out_base + ".wav"
+    cmd = (
+        [piper_bin, "--model", model_path, "--output_file", out_wav]
+        if piper_bin
+        else [sys.executable, "-m", "piper", "--model", model_path, "--output_file", out_wav]
+    )
+    try:
+        pr = subprocess.run(
+            cmd,
+            input=(str(text or "").strip() + "\n").encode("utf-8"),
+            capture_output=True,
+            timeout=25,
+        )
+        if pr.returncode == 0 and os.path.isfile(out_wav) and os.path.getsize(out_wav) > 1000:
+            return True, out_wav
+        err_tail = (pr.stderr or b"").decode("utf-8", errors="ignore").strip()[-120:]
+        _PIPER_CIRCUIT_OPEN = True
+        log(f"[TTS • Piper Offline] Lỗi chạy Piper ({err_tail or f'code={pr.returncode}'}) -> bật ngắt mạch, chuyển tầng dự phòng.")
+    except Exception as exc:
+        _PIPER_CIRCUIT_OPEN = True
+        log(f"[TTS • Piper Offline] Ngoại lệ ({str(exc)[:80]}) -> bật ngắt mạch, chuyển tầng dự phòng.")
+    return False, ""
+
+
+def _synthesize_tts_clip(text: str, voice_mode: str, out_base: str, gemini_keys: Optional[List[str]] = None) -> Tuple[bool, str, str]:
+    """
+    Hệ thống giọng tiếng Việt tự nhiên 4 tầng v2.2 (0đ, chống chặn IP GitHub Actions):
+    1) Gemini Native TTS (dùng sẵn Gemini API Key — giọng review tự nhiên nhất, đủ 4 tông Nam/Nữ/Trẻ/Trầm)
+    2) Piper Neural TTS Offline (vi_VN-vais1000-medium chạy trực tiếp trên CPU — không giới hạn lượt, không chặn IP)
+    3) Edge-TTS (dự phòng timeout cứng 8s + ngắt mạch tức thì)
+    4) gTTS (dự phòng an toàn cuối cùng có chỉnh cao độ 4 tông giọng bằng FFmpeg)
+    Trả về (ok, engine, actual_audio_path).
+    """
+    global _EDGE_TTS_CIRCUIT_OPEN
+
+    # Tầng 1: Gemini 2.5 Flash Native TTS
+    if gemini_keys:
+        ok_gem, gem_path = _synthesize_gemini_tts_clip(text, voice_mode, out_base, gemini_keys)
+        if ok_gem:
+            return True, "gemini", gem_path
+
+    # Tầng 2: Piper Neural TTS Offline (chạy CPU cục bộ, không cần mạng sau lần tải model đầu)
+    ok_pip, pip_path = _synthesize_piper_tts_clip(text, out_base)
+    if ok_pip:
+        return True, "piper", pip_path
+
+    # Tầng 3: Edge-TTS dự phòng (timeout 8s + Circuit Breaker)
+    out_mp3 = out_base + ".mp3"
+    voice_name, rate_str, pitch_str = VOICE_PROFILES.get(voice_mode, VOICE_PROFILES["vi_female"])
+    if not _EDGE_TTS_CIRCUIT_OPEN:
+        try:
+            import edge_tts
+
+            async def _gen() -> None:
+                comm = edge_tts.Communicate(text=text, voice=voice_name, rate=rate_str, pitch=pitch_str)
+                await asyncio.wait_for(comm.save(out_mp3), timeout=8.0)
+
+            asyncio.run(_gen())
+            if os.path.isfile(out_mp3) and os.path.getsize(out_mp3) > 400:
+                return True, "edge", out_mp3
+        except Exception as exc:
+            err_txt = str(exc) or exc.__class__.__name__
+            _EDGE_TTS_CIRCUIT_OPEN = True
+            log(f"[TTS • Edge] Bị ngắt/chặn IP ({err_txt[:70]}) -> ngắt mạch tức thì, bỏ qua Edge-TTS.")
+            if os.path.isfile(out_mp3):
+                try:
+                    os.remove(out_mp3)
+                except Exception:
+                    pass
+
+    # Tầng 4: gTTS dự phòng an toàn cuối cùng
     try:
         from gtts import gTTS
         gTTS(text=text, lang="vi", slow=False).save(out_mp3)
-        return os.path.isfile(out_mp3) and os.path.getsize(out_mp3) > 400
-    except Exception:
-        return False
+        if os.path.isfile(out_mp3) and os.path.getsize(out_mp3) > 400:
+            return True, "gtts", out_mp3
+    except Exception as exc:
+        log(f"[TTS • gTTS] Lỗi: {str(exc)[:80]}")
+    return False, "", ""
 
 
 INLINE_VIDEO_MAX_BYTES = 12 * 1024 * 1024  # 12 MB raw (~16 MB base64, an toàn dưới trần 20 MB của Gemini)
@@ -1626,32 +1888,52 @@ def build_b3_sub_and_dub(
             b3=b3_cfg or {},
         )
 
-    # Chỉ tổng hợp giọng nói mới (Edge-TTS) khi người dùng CHỌN Đổi giọng (voice_mode != "keep")!
+    # Tổng hợp giọng nói 4 tầng v2.2 (Gemini Native TTS -> Piper Neural Offline -> Edge-TTS -> gTTS)
     dub_wav = ""
     if need_dub:
-        tts_entries: List[Tuple[float, float, str]] = []
+        tts_entries: List[Tuple[float, float, str, str]] = []
+        eng_counts: Dict[str, int] = {}
         for idx, (st, en, txt) in enumerate(valid_cues):
-            mp3_i = os.path.join(work_dir, f"tts_{idx}.mp3")
-            if _synthesize_tts_clip(txt, voice_mode, mp3_i):
-                tts_entries.append((st, en, mp3_i))
+            base_i = os.path.join(work_dir, f"tts_{idx}")
+            ok_tts, eng_tts, audio_i = _synthesize_tts_clip(txt, voice_mode, base_i, gemini_keys=keys)
+            if ok_tts and audio_i:
+                tts_entries.append((st, en, audio_i, eng_tts))
+                eng_counts[eng_tts] = eng_counts.get(eng_tts, 0) + 1
 
         if tts_entries:
+            eng_summary = ", ".join(f"{k}:{v}" for k, v in eng_counts.items())
+            log(f"[TTS v2.2] Đã tổng hợp xong {len(tts_entries)}/{len(valid_cues)} câu thoại (nguồn: {eng_summary})")
             dub_wav = os.path.join(work_dir, "b3_dub.wav")
             cmd = ["ffmpeg", "-y", "-f", "lavfi", "-t", f"{trim_dur:.2f}", "-i", "anullsrc=r=44100:cl=stereo"]
             fc_parts = []
             mix_inputs = ["[0:a]"]
-            for i, (st, en, mp3_i) in enumerate(tts_entries, 1):
-                cmd += ["-i", mp3_i]
-                # Tự điều chỉnh tốc độ nhẹ (1.0 .. 1.38x) nếu câu đọc dài hơn khoảng trống tới câu kế tiếp -> chống nói đè lên nhau!
+            for i, (st, en, audio_i, eng_tts) in enumerate(tts_entries, 1):
+                cmd += ["-i", audio_i]
                 next_st = tts_entries[i][0] if i < len(tts_entries) else trim_dur
                 avail = max(0.7, next_st - st - 0.06)
-                clip_dur = _probe_audio_duration(mp3_i)
-                tempo = 1.0
-                if clip_dur > avail:
-                    tempo = min(1.38, max(1.0, clip_dur / avail))
+                clip_dur = _probe_audio_duration(audio_i)
                 delay_ms = int(round(st * 1000))
-                tempo_f = f"atempo={tempo:.3f}," if tempo > 1.02 else ""
-                fc_parts.append(f"[{i}:a]{tempo_f}adelay={delay_ms}|{delay_ms},volume=1.35[t{i}]")
+
+                if eng_tts in ("piper", "gtts"):
+                    shape_map = PIPER_VOICE_SHAPING if eng_tts == "piper" else GTTS_VOICE_SHAPING
+                    v_pitch, v_base_speed = shape_map.get(voice_mode, (1.00, 1.06))
+                    target_speed = v_base_speed
+                    if clip_dur > 0 and (clip_dur / target_speed) > avail:
+                        target_speed = min(1.42, max(v_base_speed, clip_dur / avail))
+                    atempo_val = max(0.52, min(1.96, target_speed / v_pitch))
+                    if abs(v_pitch - 1.0) > 0.01:
+                        sr_pitch = int(round(44100 * v_pitch))
+                        chain = f"aresample=44100,asetrate={sr_pitch},aresample=44100,atempo={atempo_val:.3f}"
+                    else:
+                        chain = f"atempo={atempo_val:.3f}"
+                    fc_parts.append(f"[{i}:a]{chain},adelay={delay_ms}|{delay_ms},volume=1.35[t{i}]")
+                else:
+                    # Gemini Native TTS và Edge-TTS đã có giọng Nam/Nữ/Trẻ/Trầm gốc tự nhiên -> chỉ căn nhịp chống chồng câu
+                    tempo = 1.0
+                    if clip_dur > avail:
+                        tempo = min(1.38, max(1.0, clip_dur / avail))
+                    tempo_f = f"atempo={tempo:.3f}," if tempo > 1.02 else ""
+                    fc_parts.append(f"[{i}:a]{tempo_f}adelay={delay_ms}|{delay_ms},volume=1.35[t{i}]")
                 mix_inputs.append(f"[t{i}]")
             fc_parts.append(f"{''.join(mix_inputs)}amix=inputs={len(mix_inputs)}:duration=first:normalize=0[aout]")
             cmd += ["-filter_complex", ";".join(fc_parts), "-map", "[aout]", "-ac", "2", "-ar", "44100", dub_wav]
@@ -2037,7 +2319,7 @@ def process_one_job(item: Dict[str, Any], gemini_keys: List[str], pa2_url: str, 
                 logo_img_path=logo_img_path,
             )
             q_lbl = str(b2.get("quality") or "720p").upper()
-            log(f"Đang render FFmpeg B2/B3 v2.0 ({q_lbl} • Lanczos/CRF18) chuẩn 9:16 H.264/AAC...")
+            log(f"Đang render FFmpeg B2/B3 v2.2 ({q_lbl} • Lanczos/CRF18) chuẩn 9:16 H.264/AAC...")
             pr = subprocess.run(cmd, capture_output=True, text=True, timeout=360)
             if pr.returncode != 0 or not os.path.isfile(out_mp4) or os.path.getsize(out_mp4) < 20000:
                 raise RuntimeError(f"FFmpeg render lỗi: {(pr.stderr or '')[-240:]}")
