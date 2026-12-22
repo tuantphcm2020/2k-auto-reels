@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-2K Auto Reels Cloud — GitHub Actions Runner v2.2
+2K Auto Reels Cloud — GitHub Actions Runner v2.3
 Nâng cấp v1.1:
 - Hỗ trợ Logo Ảnh PNG/WebP/JPG tách nền (giải mã trực tiếp từ Cloudflare KV) & Logo Chữ
 - Hỗ trợ chỉnh Độ mờ Logo (Opacity 10-100%), Kích thước Logo (Scale 8-38%) và Vị trí Bay xung quanh (bounce DVD)
@@ -35,10 +35,15 @@ Nâng cấp v1.1:
   + Tầng 2: Piper Neural TTS Offline (vi_VN-vais1000-medium) chạy trực tiếp trên CPU GitHub Actions — 0đ, không giới hạn lượt, không bao giờ bị chặn IP
   + Tầng 3: Edge-TTS dự phòng (ngắt mạch cứng 8 giây)
   + Tầng 4: gTTS dự phòng an toàn cuối cùng (có tinh chỉnh 4 tông giọng bằng FFmpeg)
+- Nâng cấp v2.3 (Chạy tạo giọng Gemini TTS song song đa luồng — nhanh gấp 3-4 lần & chống lệch giọng):
+  + Tổng hợp song song 2-4 câu thoại cùng lúc (ThreadPoolExecutor), chia đều lên các Gemini API Key và giữ nguyên thứ tự mốc thời gian
+  + Tăng timeout Gemini TTS lên 35 giây + tự thử lại 1 lượt khi gặp nghẽn mạng tạm thời -> tránh rơi 1-2 câu lẻ sang Piper gây lệch tông giọng
+  + Khóa an toàn đa luồng (threading.Lock) cho bộ đếm xoay vòng Key, ngắt mạch và bước tải model Piper Offline
 """
 
 import asyncio
 import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 import re
@@ -47,6 +52,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 import wave
@@ -68,8 +74,12 @@ RUNNER_SECRET = os.environ.get("RUNNER_SECRET", "").strip()
 JOB_IDS_INPUT = os.environ.get("JOB_IDS", "").strip()
 
 
+_LOG_LOCK = threading.Lock()
+
+
 def log(msg: str) -> None:
-    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+    with _LOG_LOCK:
+        print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
 def find_vn_font() -> str:
@@ -1231,6 +1241,9 @@ GTTS_VOICE_SHAPING: Dict[str, Tuple[float, float]] = {
     "vi_male_deep": (0.74, 1.04),
 }
 
+_TTS_STATE_LOCK = threading.Lock()
+_PIPER_DOWNLOAD_LOCK = threading.Lock()
+
 _GEMINI_TTS_EXHAUSTED_KEYS: set = set()
 _GEMINI_TTS_RR_IDX = 0
 _PIPER_CIRCUIT_OPEN = False
@@ -1251,16 +1264,13 @@ def _probe_audio_duration(audio_path: str) -> float:
 
 def _synthesize_gemini_tts_clip(text: str, voice_mode: str, out_base: str, keys: List[str]) -> Tuple[bool, str]:
     """
-    Tầng 1: Gọi Gemini 2.5 Flash Native TTS bằng dàn Gemini API Key sẵn có.
+    Tầng 1 (An toàn đa luồng v2.3): Gọi Gemini 2.5 Flash Native TTS bằng dàn Gemini API Key sẵn có.
     - Chạy qua HTTPS API chính chủ Google -> 100% không bị chặn IP GitHub Actions.
-    - Xoay vòng đều các Key để tối ưu hạn mức miễn phí; Key nào chạm 429/403 sẽ được bỏ qua ngay ở câu sau.
+    - Xoay vòng đều các Key dưới khóa threading.Lock để các luồng song song phân tải vào từng Key khác nhau.
+    - Timeout 35 giây + tự thử lại 1 lượt nếu chỉ gặp nghẽn mạng tạm thời -> tránh rơi câu lẻ sang Piper gây lệch giọng.
     """
     global _GEMINI_TTS_RR_IDX
     if not keys:
-        return False, ""
-
-    available = [k for k in keys if k and k not in _GEMINI_TTS_EXHAUSTED_KEYS]
-    if not available:
         return False, ""
 
     voice_name = GEMINI_TTS_VOICES.get(voice_mode, "Kore")
@@ -1284,107 +1294,139 @@ def _synthesize_gemini_tts_clip(text: str, voice_mode: str, out_base: str, keys:
         },
     }
 
-    start_i = _GEMINI_TTS_RR_IDX % len(available)
-    _GEMINI_TTS_RR_IDX += 1
-    ordered_keys = available[start_i:] + available[:start_i]
+    for attempt in range(2):
+        with _TTS_STATE_LOCK:
+            available = [k for k in keys if k and k not in _GEMINI_TTS_EXHAUSTED_KEYS]
+            if not available:
+                return False, ""
+            start_i = _GEMINI_TTS_RR_IDX % len(available)
+            _GEMINI_TTS_RR_IDX += 1
+        ordered_keys = available[start_i:] + available[:start_i]
 
-    for key in ordered_keys:
-        for model in GEMINI_TTS_MODELS:
-            try:
-                r = requests.post(
-                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={urllib.parse.quote(key)}",
-                    json=payload,
-                    timeout=22,
-                )
-                if r.status_code in (401, 403, 429):
-                    _GEMINI_TTS_EXHAUSTED_KEYS.add(key)
-                    log(f"[TTS • Gemini] Key ...{key[-6:]} tạm hết lượt/từ chối (HTTP {r.status_code}) -> chuyển key/tầng tiếp.")
-                    break
-                if not r.ok:
+        saw_transient_err = False
+        for key in ordered_keys:
+            with _TTS_STATE_LOCK:
+                if key in _GEMINI_TTS_EXHAUSTED_KEYS:
                     continue
-
-                rj = r.json() if r.content else {}
-                parts = (((rj.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
-                inline = None
-                for p in parts:
-                    if isinstance(p, dict) and (p.get("inlineData") or p.get("inline_data")):
-                        inline = p.get("inlineData") or p.get("inline_data")
+            for model in GEMINI_TTS_MODELS:
+                try:
+                    r = requests.post(
+                        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={urllib.parse.quote(key)}",
+                        json=payload,
+                        timeout=35,
+                    )
+                    if r.status_code in (401, 403, 429):
+                        with _TTS_STATE_LOCK:
+                            first_mark = key not in _GEMINI_TTS_EXHAUSTED_KEYS
+                            _GEMINI_TTS_EXHAUSTED_KEYS.add(key)
+                        if first_mark:
+                            log(f"[TTS • Gemini] Key ...{key[-6:]} tạm hết lượt/từ chối (HTTP {r.status_code}) -> chuyển key/tầng tiếp.")
                         break
-                if not inline or not inline.get("data"):
+                    if not r.ok:
+                        saw_transient_err = True
+                        continue
+
+                    rj = r.json() if r.content else {}
+                    parts = (((rj.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
+                    inline = None
+                    for p in parts:
+                        if isinstance(p, dict) and (p.get("inlineData") or p.get("inline_data")):
+                            inline = p.get("inlineData") or p.get("inline_data")
+                            break
+                    if not inline or not inline.get("data"):
+                        saw_transient_err = True
+                        continue
+
+                    raw_bytes = base64.b64decode(inline["data"])
+                    if len(raw_bytes) < 800:
+                        saw_transient_err = True
+                        continue
+
+                    mime = str(inline.get("mimeType") or inline.get("mime_type") or "audio/L16;codec=pcm;rate=24000").lower()
+                    if "pcm" in mime or "l16" in mime:
+                        m_rate = re.search(r"rate=(\d+)", mime)
+                        sample_rate = int(m_rate.group(1)) if m_rate else 24000
+                        out_wav = out_base + ".wav"
+                        with wave.open(out_wav, "wb") as wf:
+                            wf.setnchannels(1)
+                            wf.setsampwidth(2)
+                            wf.setframerate(sample_rate)
+                            wf.writeframes(raw_bytes)
+                        if os.path.isfile(out_wav) and os.path.getsize(out_wav) > 1000:
+                            return True, out_wav
+                    else:
+                        ext = ".mp3" if ("mpeg" in mime or "mp3" in mime) else ".wav"
+                        out_p = out_base + ext
+                        with open(out_p, "wb") as f:
+                            f.write(raw_bytes)
+                        if os.path.isfile(out_p) and os.path.getsize(out_p) > 800:
+                            return True, out_p
+                except Exception as exc:
+                    saw_transient_err = True
+                    log(f"[TTS • Gemini] Lỗi tạm ({str(exc)[:65]}), thử key/tầng tiếp...")
                     continue
 
-                raw_bytes = base64.b64decode(inline["data"])
-                if len(raw_bytes) < 800:
-                    continue
-
-                mime = str(inline.get("mimeType") or inline.get("mime_type") or "audio/L16;codec=pcm;rate=24000").lower()
-                if "pcm" in mime or "l16" in mime:
-                    m_rate = re.search(r"rate=(\d+)", mime)
-                    sample_rate = int(m_rate.group(1)) if m_rate else 24000
-                    out_wav = out_base + ".wav"
-                    with wave.open(out_wav, "wb") as wf:
-                        wf.setnchannels(1)
-                        wf.setsampwidth(2)
-                        wf.setframerate(sample_rate)
-                        wf.writeframes(raw_bytes)
-                    if os.path.isfile(out_wav) and os.path.getsize(out_wav) > 1000:
-                        return True, out_wav
-                else:
-                    ext = ".mp3" if ("mpeg" in mime or "mp3" in mime) else ".wav"
-                    out_p = out_base + ext
-                    with open(out_p, "wb") as f:
-                        f.write(raw_bytes)
-                    if os.path.isfile(out_p) and os.path.getsize(out_p) > 800:
-                        return True, out_p
-            except Exception as exc:
-                log(f"[TTS • Gemini] Lỗi tạm ({str(exc)[:65]}), thử key/tầng tiếp...")
-                continue
+        if not saw_transient_err:
+            break
+        if attempt == 0:
+            time.sleep(1.0)
 
     return False, ""
 
 
 def _ensure_piper_vi_model() -> str:
-    """Tải 1 lần mô hình giọng Neural tiếng Việt vi_VN-vais1000-medium (~60MB) cho Piper chạy Offline."""
+    """Tải 1 lần mô hình giọng Neural tiếng Việt vi_VN-vais1000-medium (~60MB) cho Piper chạy Offline (an toàn đa luồng)."""
     global _PIPER_MODEL_CACHE, _PIPER_CIRCUIT_OPEN
-    if _PIPER_CIRCUIT_OPEN:
-        return ""
-    if _PIPER_MODEL_CACHE and os.path.isfile(_PIPER_MODEL_CACHE):
-        return _PIPER_MODEL_CACHE
+    with _TTS_STATE_LOCK:
+        if _PIPER_CIRCUIT_OPEN:
+            return ""
+        if _PIPER_MODEL_CACHE and os.path.isfile(_PIPER_MODEL_CACHE):
+            return _PIPER_MODEL_CACHE
 
-    cache_dir = os.path.join(os.path.expanduser("~"), ".cache", "2k_piper_voices")
-    os.makedirs(cache_dir, exist_ok=True)
-    onnx_p = os.path.join(cache_dir, f"{PIPER_VI_MODEL_NAME}.onnx")
-    cfg_p = onnx_p + ".json"
+    with _PIPER_DOWNLOAD_LOCK:
+        with _TTS_STATE_LOCK:
+            if _PIPER_CIRCUIT_OPEN:
+                return ""
+            if _PIPER_MODEL_CACHE and os.path.isfile(_PIPER_MODEL_CACHE):
+                return _PIPER_MODEL_CACHE
 
-    if os.path.isfile(onnx_p) and os.path.getsize(onnx_p) > 5_000_000 and os.path.isfile(cfg_p) and os.path.getsize(cfg_p) > 100:
-        _PIPER_MODEL_CACHE = onnx_p
-        return onnx_p
+        cache_dir = os.path.join(os.path.expanduser("~"), ".cache", "2k_piper_voices")
+        os.makedirs(cache_dir, exist_ok=True)
+        onnx_p = os.path.join(cache_dir, f"{PIPER_VI_MODEL_NAME}.onnx")
+        cfg_p = onnx_p + ".json"
 
-    try:
-        log(f"[TTS • Piper Offline] Đang tải mô hình giọng Việt Neural ({PIPER_VI_MODEL_NAME})...")
-        for url, dst, min_sz in (
-            (f"{PIPER_VI_BASE_URL}/{PIPER_VI_MODEL_NAME}.onnx.json", cfg_p, 100),
-            (f"{PIPER_VI_BASE_URL}/{PIPER_VI_MODEL_NAME}.onnx", onnx_p, 5_000_000),
-        ):
-            tmp_dst = dst + ".tmp"
-            with requests.get(url, headers={"User-Agent": CHROME_UA}, stream=True, timeout=60) as r:
-                if not r.ok:
-                    raise RuntimeError(f"HTTP {r.status_code} khi tải {os.path.basename(dst)}")
-                with open(tmp_dst, "wb") as f:
-                    for chunk in r.iter_content(chunk_size=131072):
-                        if chunk:
-                            f.write(chunk)
-            if not os.path.isfile(tmp_dst) or os.path.getsize(tmp_dst) < min_sz:
-                raise RuntimeError(f"File {os.path.basename(dst)} tải về không đủ dung lượng")
-            shutil.move(tmp_dst, dst)
+        if os.path.isfile(onnx_p) and os.path.getsize(onnx_p) > 5_000_000 and os.path.isfile(cfg_p) and os.path.getsize(cfg_p) > 100:
+            with _TTS_STATE_LOCK:
+                _PIPER_MODEL_CACHE = onnx_p
+            return onnx_p
 
-        _PIPER_MODEL_CACHE = onnx_p
-        log(f"[TTS • Piper Offline] Đã sẵn sàng mô hình giọng Việt Neural ({os.path.getsize(onnx_p)/1048576:.1f} MB)!")
-        return onnx_p
-    except Exception as exc:
-        _PIPER_CIRCUIT_OPEN = True
-        log(f"[TTS • Piper Offline] Không tải được model ({str(exc)[:80]}) -> chuyển tầng dự phòng.")
-        return ""
+        try:
+            log(f"[TTS • Piper Offline] Đang tải mô hình giọng Việt Neural ({PIPER_VI_MODEL_NAME})...")
+            for url, dst, min_sz in (
+                (f"{PIPER_VI_BASE_URL}/{PIPER_VI_MODEL_NAME}.onnx.json", cfg_p, 100),
+                (f"{PIPER_VI_BASE_URL}/{PIPER_VI_MODEL_NAME}.onnx", onnx_p, 5_000_000),
+            ):
+                tmp_dst = dst + ".tmp"
+                with requests.get(url, headers={"User-Agent": CHROME_UA}, stream=True, timeout=60) as r:
+                    if not r.ok:
+                        raise RuntimeError(f"HTTP {r.status_code} khi tải {os.path.basename(dst)}")
+                    with open(tmp_dst, "wb") as f:
+                        for chunk in r.iter_content(chunk_size=131072):
+                            if chunk:
+                                f.write(chunk)
+                if not os.path.isfile(tmp_dst) or os.path.getsize(tmp_dst) < min_sz:
+                    raise RuntimeError(f"File {os.path.basename(dst)} tải về không đủ dung lượng")
+                shutil.move(tmp_dst, dst)
+
+            with _TTS_STATE_LOCK:
+                _PIPER_MODEL_CACHE = onnx_p
+            log(f"[TTS • Piper Offline] Đã sẵn sàng mô hình giọng Việt Neural ({os.path.getsize(onnx_p)/1048576:.1f} MB)!")
+            return onnx_p
+        except Exception as exc:
+            with _TTS_STATE_LOCK:
+                _PIPER_CIRCUIT_OPEN = True
+            log(f"[TTS • Piper Offline] Không tải được model ({str(exc)[:80]}) -> chuyển tầng dự phòng.")
+            return ""
 
 
 def _synthesize_piper_tts_clip(text: str, out_base: str) -> Tuple[bool, str]:
@@ -1393,18 +1435,21 @@ def _synthesize_piper_tts_clip(text: str, out_base: str) -> Tuple[bool, str]:
     - 0đ, không giới hạn số lượng, KHÔNG BAO GIỜ bị chặn IP.
     """
     global _PIPER_CIRCUIT_OPEN
-    if _PIPER_CIRCUIT_OPEN:
-        return False, ""
+    with _TTS_STATE_LOCK:
+        if _PIPER_CIRCUIT_OPEN:
+            return False, ""
 
     piper_bin = shutil.which("piper")
     if not piper_bin:
         try:
             import importlib.util as _iu
             if _iu.find_spec("piper") is None:
-                _PIPER_CIRCUIT_OPEN = True
+                with _TTS_STATE_LOCK:
+                    _PIPER_CIRCUIT_OPEN = True
                 return False, ""
         except Exception:
-            _PIPER_CIRCUIT_OPEN = True
+            with _TTS_STATE_LOCK:
+                _PIPER_CIRCUIT_OPEN = True
             return False, ""
 
     model_path = _ensure_piper_vi_model()
@@ -1427,18 +1472,20 @@ def _synthesize_piper_tts_clip(text: str, out_base: str) -> Tuple[bool, str]:
         if pr.returncode == 0 and os.path.isfile(out_wav) and os.path.getsize(out_wav) > 1000:
             return True, out_wav
         err_tail = (pr.stderr or b"").decode("utf-8", errors="ignore").strip()[-120:]
-        _PIPER_CIRCUIT_OPEN = True
+        with _TTS_STATE_LOCK:
+            _PIPER_CIRCUIT_OPEN = True
         log(f"[TTS • Piper Offline] Lỗi chạy Piper ({err_tail or f'code={pr.returncode}'}) -> bật ngắt mạch, chuyển tầng dự phòng.")
     except Exception as exc:
-        _PIPER_CIRCUIT_OPEN = True
+        with _TTS_STATE_LOCK:
+            _PIPER_CIRCUIT_OPEN = True
         log(f"[TTS • Piper Offline] Ngoại lệ ({str(exc)[:80]}) -> bật ngắt mạch, chuyển tầng dự phòng.")
     return False, ""
 
 
 def _synthesize_tts_clip(text: str, voice_mode: str, out_base: str, gemini_keys: Optional[List[str]] = None) -> Tuple[bool, str, str]:
     """
-    Hệ thống giọng tiếng Việt tự nhiên 4 tầng v2.2 (0đ, chống chặn IP GitHub Actions):
-    1) Gemini Native TTS (dùng sẵn Gemini API Key — giọng review tự nhiên nhất, đủ 4 tông Nam/Nữ/Trẻ/Trầm)
+    Hệ thống giọng tiếng Việt tự nhiên 4 tầng v2.3 (an toàn đa luồng, 0đ, chống chặn IP GitHub Actions):
+    1) Gemini Native TTS (timeout 35s + thử lại 1 lượt + phân tải song song đều các Gemini API Key)
     2) Piper Neural TTS Offline (vi_VN-vais1000-medium chạy trực tiếp trên CPU — không giới hạn lượt, không chặn IP)
     3) Edge-TTS (dự phòng timeout cứng 8s + ngắt mạch tức thì)
     4) gTTS (dự phòng an toàn cuối cùng có chỉnh cao độ 4 tông giọng bằng FFmpeg)
@@ -1457,10 +1504,12 @@ def _synthesize_tts_clip(text: str, voice_mode: str, out_base: str, gemini_keys:
     if ok_pip:
         return True, "piper", pip_path
 
-    # Tầng 3: Edge-TTS dự phòng (timeout 8s + Circuit Breaker)
+    # Tầng 3: Edge-TTS dự phòng (timeout 8s + Circuit Breaker an toàn đa luồng)
     out_mp3 = out_base + ".mp3"
     voice_name, rate_str, pitch_str = VOICE_PROFILES.get(voice_mode, VOICE_PROFILES["vi_female"])
-    if not _EDGE_TTS_CIRCUIT_OPEN:
+    with _TTS_STATE_LOCK:
+        edge_open = _EDGE_TTS_CIRCUIT_OPEN
+    if not edge_open:
         try:
             import edge_tts
 
@@ -1473,8 +1522,11 @@ def _synthesize_tts_clip(text: str, voice_mode: str, out_base: str, gemini_keys:
                 return True, "edge", out_mp3
         except Exception as exc:
             err_txt = str(exc) or exc.__class__.__name__
-            _EDGE_TTS_CIRCUIT_OPEN = True
-            log(f"[TTS • Edge] Bị ngắt/chặn IP ({err_txt[:70]}) -> ngắt mạch tức thì, bỏ qua Edge-TTS.")
+            with _TTS_STATE_LOCK:
+                first_trip = not _EDGE_TTS_CIRCUIT_OPEN
+                _EDGE_TTS_CIRCUIT_OPEN = True
+            if first_trip:
+                log(f"[TTS • Edge] Bị ngắt/chặn IP ({err_txt[:70]}) -> ngắt mạch tức thì, bỏ qua Edge-TTS.")
             if os.path.isfile(out_mp3):
                 try:
                     os.remove(out_mp3)
@@ -1888,21 +1940,48 @@ def build_b3_sub_and_dub(
             b3=b3_cfg or {},
         )
 
-    # Tổng hợp giọng nói 4 tầng v2.2 (Gemini Native TTS -> Piper Neural Offline -> Edge-TTS -> gTTS)
+    # Tổng hợp giọng nói 4 tầng song song v2.3 (Gemini Native TTS -> Piper Neural Offline -> Edge-TTS -> gTTS)
     dub_wav = ""
     if need_dub:
-        tts_entries: List[Tuple[float, float, str, str]] = []
-        eng_counts: Dict[str, int] = {}
-        for idx, (st, en, txt) in enumerate(valid_cues):
+        tts_t0 = time.time()
+        n_cues = len(valid_cues)
+        n_workers = max(1, min(4, max(2, len(keys)), n_cues))
+        log(f"[TTS v2.3] Đang tổng hợp song song {n_cues} câu thoại ({n_workers} luồng, giọng={voice_mode})...")
+
+        ordered_results: List[Optional[Tuple[float, float, str, str]]] = [None] * n_cues
+
+        def _worker_task(idx: int, st: float, en: float, txt: str) -> Tuple[int, Optional[Tuple[float, float, str, str]]]:
             base_i = os.path.join(work_dir, f"tts_{idx}")
             ok_tts, eng_tts, audio_i = _synthesize_tts_clip(txt, voice_mode, base_i, gemini_keys=keys)
             if ok_tts and audio_i:
-                tts_entries.append((st, en, audio_i, eng_tts))
-                eng_counts[eng_tts] = eng_counts.get(eng_tts, 0) + 1
+                return idx, (st, en, audio_i, eng_tts)
+            return idx, None
+
+        if n_workers == 1:
+            for idx, (st, en, txt) in enumerate(valid_cues):
+                _, res_item = _worker_task(idx, st, en, txt)
+                ordered_results[idx] = res_item
+        else:
+            with ThreadPoolExecutor(max_workers=n_workers) as ex:
+                futs = [ex.submit(_worker_task, idx, st, en, txt) for idx, (st, en, txt) in enumerate(valid_cues)]
+                for fut in as_completed(futs):
+                    try:
+                        r_idx, res_item = fut.result()
+                        ordered_results[r_idx] = res_item
+                    except Exception as exc:
+                        log(f"[TTS v2.3] Lỗi 1 luồng phụ: {str(exc)[:80]}")
+
+        tts_entries: List[Tuple[float, float, str, str]] = []
+        eng_counts: Dict[str, int] = {}
+        for item in ordered_results:
+            if item:
+                tts_entries.append(item)
+                eng_counts[item[3]] = eng_counts.get(item[3], 0) + 1
 
         if tts_entries:
+            elapsed_tts = time.time() - tts_t0
             eng_summary = ", ".join(f"{k}:{v}" for k, v in eng_counts.items())
-            log(f"[TTS v2.2] Đã tổng hợp xong {len(tts_entries)}/{len(valid_cues)} câu thoại (nguồn: {eng_summary})")
+            log(f"[TTS v2.3 • {n_workers} luồng] Đã tổng hợp xong {len(tts_entries)}/{n_cues} câu thoại trong {elapsed_tts:.1f}s (nguồn: {eng_summary})")
             dub_wav = os.path.join(work_dir, "b3_dub.wav")
             cmd = ["ffmpeg", "-y", "-f", "lavfi", "-t", f"{trim_dur:.2f}", "-i", "anullsrc=r=44100:cl=stereo"]
             fc_parts = []
@@ -2319,7 +2398,7 @@ def process_one_job(item: Dict[str, Any], gemini_keys: List[str], pa2_url: str, 
                 logo_img_path=logo_img_path,
             )
             q_lbl = str(b2.get("quality") or "720p").upper()
-            log(f"Đang render FFmpeg B2/B3 v2.2 ({q_lbl} • Lanczos/CRF18) chuẩn 9:16 H.264/AAC...")
+            log(f"Đang render FFmpeg B2/B3 v2.3 ({q_lbl} • Lanczos/CRF18) chuẩn 9:16 H.264/AAC...")
             pr = subprocess.run(cmd, capture_output=True, text=True, timeout=360)
             if pr.returncode != 0 or not os.path.isfile(out_mp4) or os.path.getsize(out_mp4) < 20000:
                 raise RuntimeError(f"FFmpeg render lỗi: {(pr.stderr or '')[-240:]}")
